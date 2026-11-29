@@ -42,6 +42,55 @@ async page => {
   const dialog = page.getByRole('dialog', { name: '代理 IP 配置与检测', exact: true });
   const card = dialog.locator('.proxy-management-card').filter({ has: page.getByRole('button', { name: '编辑代理 203.0.113.7', exact: true }) });
   await open();
+  await test('allocation-filters-share-availability-and-distinguish-exhaustion-expiry-cooldown',async()=>{
+    const saved=nodes.map(node=>structuredClone(node));
+    const filters=dialog.getByRole('group',{name:'代理分配状态筛选',exact:true});
+    const refresh=()=>dialog.getByRole('button',{name:'读取代理',exact:true}).click();
+    const clone=(id,patch)=>({...structuredClone(saved[0]),id,name:'Filter '+id,ipAddress:`203.0.113.${id}`,...patch});
+    const expectIds=async ids=>{
+      await page.waitForFunction(ids=>{
+        const cards=[...document.querySelectorAll('.proxy-management-card')];
+        return cards.length===ids.length&&ids.every(id=>cards.some(el=>el.getAttribute('aria-label')===`代理 IP 203.0.113.${id}`));
+      },ids);
+    };
+    try {
+      nodes.splice(0,nodes.length,
+        clone(7,{}),clone(8,{availableForBinding:false,iproyal:{balanceAllocationPaused:true,autoAllocationPaused:true}}),
+        clone(9,{availableForBinding:false,reuseCooldown:{paused:true,days:3,extraDays:2,availableAt:'2030-01-01T00:00:00Z'}}),
+        clone(10,{availableForBinding:false,iproyal:{usageCooldownPaused:true,balanceAllocationPaused:false,autoAllocationPaused:true}}),
+        clone(11,{availableForBinding:false,status:'expired'}),clone(12,{expiresAt:'2020-01-01T00:00:00Z'}),
+        clone(13,{allocationPaused:true}),clone(14,{status:'inactive'}),
+        clone(15,{availableForBinding:false,iproyal:{balanceAllocationPaused:true,usageCooldownPaused:true,autoAllocationPaused:true}}),
+        clone(16,{iproyal:{expiresAt:'2020-01-01T00:00:00Z'}}));
+      await refresh();await expectIds([7,8,9,10,11,12,13,14,15,16]);
+      check((await filters.getByRole('button',{name:'可分配',exact:true}).innerText()).includes('1'),'available count differs');
+      await filters.getByRole('button',{name:'可分配',exact:true}).click();await expectIds([7]);
+      await filters.getByRole('button',{name:'用量耗尽',exact:true}).click();await expectIds([8,15]);
+      const exhausted=dialog.getByRole('article',{name:'代理 IP 203.0.113.8',exact:true});
+      check((await exhausted.getByRole('switch',{name:/参与分配/}).innerText()).includes('用量耗尽'),'old balance label remains');
+      check(!(await dialog.innerText()).includes('余额不足'),'old label remains in proxy dialog');
+      await filters.getByRole('button',{name:'已过期',exact:true}).click();await expectIds([11,12,16]);
+      await filters.getByRole('button',{name:'分配冷却中',exact:true}).click();await expectIds([9,10,15]);
+      check(await filters.getByRole('button',{name:'分配冷却中',exact:true}).getAttribute('aria-pressed')==='true','selected state missing');
+      await dialog.getByRole('searchbox',{name:'搜索代理列表'}).fill('Filter 10');await expectIds([10]);
+      await page.screenshot({path:evidence+'/proxy-filter-desktop.png'});
+      await dialog.getByRole('searchbox',{name:'搜索代理列表'}).fill('no-such-IP');await expectIds([]);
+      await dialog.getByRole('button',{name:'清除筛选',exact:true}).click();await expectIds([7,8,9,10,11,12,13,14,15,16]);
+      await page.setViewportSize({width:375,height:812});await filters.scrollIntoViewIfNeeded();
+      check(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'mobile filter overflow');
+      const heights=await filters.getByRole('button').evaluateAll(buttons=>buttons.map(b=>b.getBoundingClientRect().height));
+      check(heights.every(h=>h>=44),'small mobile filter hit area');
+      await filters.getByRole('button',{name:'分配冷却中',exact:true}).click();await expectIds([9,10,15]);
+      await page.screenshot({path:evidence+'/proxy-filter-mobile.png'});
+      nodes[2].reuseCooldown.paused=false;nodes[2].availableForBinding=true;
+      await refresh();await expectIds([10,15]);
+      check((await filters.getByRole('button',{name:'可分配',exact:true}).innerText()).includes('2'),'counts did not update on refresh');
+    } finally {
+      nodes.splice(0,nodes.length,...saved);await refresh();
+      await dialog.getByRole('searchbox',{name:'搜索代理列表'}).fill('');
+      await filters.getByRole('button',{name:'全部',exact:true}).click();await page.setViewportSize({width:1440,height:1000});
+    }
+  });
   await test('available-IP-count-deduplicates-and-excludes-cooldown-or-paused-nodes', async () => {
     const summary = page.getByRole('region', { name: '代理 IP 配置', exact: true }).getByLabel('可分配代理 IP 数量', { exact: true });
     const count = dialog.getByLabel('可分配代理 IP 数量', { exact: true });

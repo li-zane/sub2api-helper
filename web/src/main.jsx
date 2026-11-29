@@ -79,7 +79,7 @@ import "./styles.css";
 import { logoutAccountSessions, proxySwitchSelectionState } from "./account-session-actions.mjs";
 import { ProxyQualityPanel } from "./proxy-quality.jsx";
 import { proxyMatches } from './proxy-search.mjs';
-import { allocatableIpCount } from './proxy-availability.mjs';
+import { allocatableIpCount, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
 import './proxy-inventory.css';
 import { WebLoginBatch } from "./web-login-batch.jsx";
 import { FingerprintSettingsButton, ModelFingerprintPolicyContext, readEnabledPlanTypes } from "./model-fingerprint.jsx";
@@ -6596,18 +6596,32 @@ function proxyDistributionByIp(proxies) {
 function ProxyManagementCards({ proxies, ...props }) {
   const [now, setNow] = useState(Date.now);
   const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60000);
     return () => clearInterval(timer);
   }, []);
-  const visible = proxies.filter(node => proxyMatches({ ipAddress: node.ipAddress, names: [node.name], nodes: [node] }, query));
+  const filters = [['all', '全部'], ['available', '可分配'], ['exhausted', '用量耗尽'], ['expired', '已过期'], ['cooldown', '分配冷却中']];
+  const visible = proxies.filter(node => proxyMatchesAllocationFilter(node, statusFilter, now)
+    && proxyMatches({ ipAddress: node.ipAddress, names: [node.name], nodes: [node] }, query));
   return <>
     <div className="proxy-inventory-toolbar">
+      <div className="proxy-inventory-search-row">
       <input type="search" aria-label="搜索代理列表" placeholder="搜索 IP、名称、城市或 ID" value={query} onChange={event => setQuery(event.target.value)} />
       <span>{visible.length} / {proxies.length} 个 IP</span>
+      </div>
+      <div className="proxy-inventory-filters" role="group" aria-label="代理分配状态筛选">
+        {filters.map(([value, label]) => <button key={value} type="button" aria-pressed={statusFilter === value}
+          aria-label={label} onClick={() => setStatusFilter(value)}
+          title={value === 'cooldown' ? '包括 IP 使用冷却和 IPRoyal 用量阈值冷却' : undefined}>
+          {label}<span>{proxies.filter(node => proxyMatchesAllocationFilter(node, value, now)).length}</span>
+        </button>)}
+      </div>
     </div>
     {visible.map(node => <ProxyInventoryCard key={node.id} node={node} now={now} {...props} />)}
-    {!visible.length && <p className="proxy-inventory-empty">没有匹配的代理</p>}
+    {!visible.length && <div className="proxy-inventory-empty"><p>没有匹配的代理</p>
+      {(query || statusFilter !== 'all') && <button type="button" className="secondary-button compact-btn" onClick={() => { setQuery(''); setStatusFilter('all'); }}>清除筛选</button>}
+    </div>}
   </>;
 }
 

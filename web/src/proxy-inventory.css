@@ -36,13 +36,36 @@ dialog.batch-dialog.proxy-settings-dialog {
   top: -24px;
   z-index: 6;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
   gap: 10px;
   padding: 10px 0;
   margin: -6px 0 2px;
   background: rgba(255, 255, 255, 0.95);
   border-bottom: 1px solid var(--line);
 }
+
+.proxy-inventory-search-row { display: flex; align-items: center; gap: 10px; }
+.proxy-inventory-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.proxy-inventory-filters button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.proxy-inventory-filters button[aria-pressed="true"] { color: #0059c7; border-color: #80b8ff; background: #edf5ff; }
+.proxy-inventory-filters button:focus-visible { outline: 2px solid #1677ff; outline-offset: 2px; }
+.proxy-inventory-toolbar .proxy-inventory-filters span { padding: 1px 5px; border: 0; background: transparent; color: inherit; }
+@media (max-width: 640px) { .proxy-inventory-filters button { min-height: 44px; } }
 
 @supports (backdrop-filter: blur(8px)) {
   .proxy-inventory-toolbar {
@@ -112,7 +135,7 @@ dialog.batch-dialog.proxy-settings-dialog {
   background: var(--surface);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
-  scroll-margin-top: 72px;
+  scroll-margin-top: 160px;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
