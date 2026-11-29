@@ -10981,6 +10981,20 @@ export function createConsoleApp(options = {}) {
       };
     }
 
+    // In the explicit email----password----2FA format, a trailing password
+    // hyphen belongs to the password. Split the final four hyphens, preserving
+    // the prefix, instead of leaving the entire secret appended to the password.
+    const runs = [...line.matchAll(/-+/g)];
+    const leading = runs.find(match => match[0].length === 4 && isEmail(line.slice(0, match.index).trim()));
+    const tail = runs.at(-1);
+    if (leading && tail.index > leading.index && tail[0].length >= 5 && tail[0].length <= 7
+      && line.slice(leading.index + 4, tail.index).trim() && isTotpSecretCandidate(line.slice(tail.index + tail[0].length).trim())) {
+      const split = splitWithSelectedMatches(line, runs.flatMap(match => match === tail
+        ? [{ index: match.index + match[0].length - 4, value: '----' }]
+        : match[0].length === 4 ? [{ index: match.index, value: '----' }] : []));
+      const canonical = parseAccountLineWithDelimiter(line, { id: 'hyphen-4', split: () => split, priority: 110 }, lineNumber);
+      if (canonical?.entry && !passwordContainsStructuredField(canonical.entry.password)) return canonical.entry;
+    }
     const parsed = accountDelimiterCandidates(line)
       .map((delimiter) => parseAccountLineWithDelimiter(line, delimiter, lineNumber))
       .filter(Boolean);
@@ -11258,7 +11272,7 @@ export function createConsoleApp(options = {}) {
   function passwordContainsStructuredField(password) {
     const text = String(password || "");
     if (!text) return false;
-    const patterns = [/-{3,4}/g, /\|+/g, /:{2,}/g, /[;；]+/g, /[,，]+/g, / {2,}/g];
+    const patterns = [/-{3,}/g, /\|+/g, /:{2,}/g, /[;；]+/g, /[,，]+/g, / {2,}/g];
     return patterns.some((pattern) => {
       const split = splitPreservingDelimiters(text, pattern);
       return split.separators.length > 0 && split.segments.some((segment) => (
@@ -11598,6 +11612,12 @@ export function createConsoleApp(options = {}) {
       totpSecret: hasTotpSecret ? totpSecret : job.totpSecret,
       proxyUrl: job.proxyUrl,
     });
+    if (persisted) {
+      const saved = await credentialStore.load(job.email);
+      if (saved.password !== password || saved.totpSecret !== totpSecret) {
+        throw httpError(500, '凭据保存后读取校验失败，请重新读取并核对后重试');
+      }
+    }
     if (hasPassword) {
       job.password = password;
       job.passwordManualOverride = true;

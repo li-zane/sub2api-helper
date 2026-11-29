@@ -4417,6 +4417,7 @@ function CredentialDialog({ token, job, readOnlyReason = "", accountProxyUrl, to
       setSub2apiJson(next.sub2apiJson || sub2apiJson);
       setPasswordDirty(false);
       setTotpDirty(false);
+      if (data.job) onJobUpdate?.(data.job);
       notify(next.persisted === false
         ? "已更新当前进程凭据，但系统未提供持久凭据存储"
         : "凭据已更新并保存");
@@ -4613,6 +4614,7 @@ function CredentialDialog({ token, job, readOnlyReason = "", accountProxyUrl, to
                   <Copy size={16} />
                 </button>
               </div>
+              <small className="credential-value-shape">密码共 {password.length} 个字符{password.endsWith('-') ? '，末尾的 - 会原样保存' : ''}</small>
             </div>
             {details?.hasPassword && !details?.passwordAvailable && (
               <div className="credential-warning credential-warning-block">
