@@ -108,6 +108,7 @@ const ProxyCreateDialog = deferredDialog("新增代理", () => import("./proxy-c
 import { ProxyInventoryCard } from "./proxy-inventory-card.jsx";
 import { IproyalPatrol } from "./iproyal-patrol.jsx";
 const ProxyEditDialog = deferredDialog("编辑代理", () => import("./proxy-edit-dialog.jsx").then(m => m.ProxyEditDialog));
+const ProxyDeleteDialog = deferredDialog("删除代理", () => import("./proxy-delete-dialog.jsx").then(m => m.ProxyDeleteDialog));
 const BoundIpDialog = deferredDialog("切换绑定 IP", () => import("./bound-ip-dialog.jsx").then(m => m.BoundIpDialog));
 const AccountLogDialog = deferredDialog("账号日志", () => import("./account-log-dialog.jsx").then(m => m.AccountLogDialog));
 
@@ -224,6 +225,7 @@ function App() {
   const [proxySettingsOpen, setProxySettingsOpen] = useState(false);
   const [proxyCreateOpen, setProxyCreateOpen] = useState(false);
   const [editingProxies, setEditingProxies] = useState(null);
+  const [deletingProxy, setDeletingProxy] = useState(null);
   const pendingProxyStatus = useRef(new Set());
   const [proxyStatusChanges, setProxyStatusChanges] = useState({});
   const [boundIpJob, setBoundIpJob] = useState(null);
@@ -341,7 +343,7 @@ function App() {
     void refresh();
     const timer = window.setInterval(refresh, proxySettingsOpen ? 3000 : 30_000);
     return () => { stopped = true; window.clearInterval(timer); };
-  }, [token, accountProxyMode, sub2apiSettings, proxySettingsOpen]);
+  }, [token, accountProxyMode, sub2apiSettings, proxySettingsOpen, taskSettings?.proxyReuseCooldown?.enabled, taskSettings?.proxyReuseCooldown?.days, taskSettings?.proxyReuseCooldown?.degradedExtraDays]);
 
   useEffect(() => {
     if (!token || !proxySettingsOpen) return undefined;
@@ -624,12 +626,25 @@ function App() {
       });
       proxyDistributionVersion.current += 1;
       setAccountProxyDistribution(current => current.map(proxy => proxy.id === id ? { ...proxy, status: result.proxy.status } : proxy));
+      void refreshAccountProxyDistribution().catch(error => notify(`状态已保存，刷新列表失败：${error.message}`, { tone: "error" }));
     } catch (requestError) {
       error = requestError.message || "切换代理状态失败";
     } finally {
       pending.delete(id);
       setProxyStatusChanges(current => ({ ...current, [id]: { error } }));
     }
+  }
+
+  function acceptProxyDeleted(id) {
+    setProxyStatusChanges(current => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    proxyDistributionVersion.current += 1;
+    setAccountProxyDistribution(current => current.filter(node => node.id !== id));
+    notify("代理已删除，使用历史已保留");
+    void refreshAccountProxyDistribution().catch(error => notify(`代理已删除，刷新列表失败：${error.message}`, { tone: "error" }));
   }
 
   function openMailRequestSettings() {
@@ -2477,7 +2492,7 @@ function App() {
                       <div className="proxy-distribution-grid">
                         <ProxyManagementCards proxies={accountProxyDistribution} request={proxyDialogRequest} onPolicySaved={acceptProxyPolicy}
                           onChecked={() => { void refreshAccountProxyDistribution().catch(() => {}); }}
-                          changes={proxyStatusChanges} editDisabled={proxySettingsSaving} onEdit={setEditingProxies} onToggle={setManagedProxyStatus} />
+                          changes={proxyStatusChanges} editDisabled={proxySettingsSaving} onEdit={setEditingProxies} onDelete={setDeletingProxy} onToggle={setManagedProxyStatus} />
                         <div className={`proxy-segment-bar unassigned ${accountProxyDirectCount > 0 ? "has-unassigned" : ""}`}>
                           <div className="proxy-segment-col segment-name" title="直连">
                             <span className="segment-name-label">直连</span>
@@ -2579,17 +2594,9 @@ function App() {
         setAccountProxyDistribution(current => current.map(node => node.id === proxy.id ? { ...node, name: proxy.name, protocol: proxy.protocol, host: proxy.host, port: proxy.port } : node));
         notify("代理配置已保存");
         void refreshAccountProxyDistribution().catch(error => notify(`代理已保存，刷新列表失败：${error.message}`, { tone: "error" }));
-      }} onDeleted={id => {
-        setProxyStatusChanges(current => {
-          const next = { ...current };
-          delete next[id];
-          return next;
-        });
-        proxyDistributionVersion.current += 1;
-        setAccountProxyDistribution(current => current.filter(node => node.id !== id));
-        notify("代理已删除");
-        void refreshAccountProxyDistribution().catch(error => notify(`代理已删除，刷新列表失败：${error.message}`, { tone: "error" }));
-      }} />}
+      }} onDeleted={acceptProxyDeleted} />}
+      {deletingProxy && <ProxyDeleteDialog proxy={deletingProxy} request={proxyDialogRequest}
+        onClose={() => setDeletingProxy(null)} onDeleted={acceptProxyDeleted} />}
       {updatesOpen&&<ProjectUpdateDialog request={proxyDialogRequest} onClose={()=>setUpdatesOpen(false)}/>}
       {financeOpen&&<FinanceDialog request={proxyDialogRequest} onClose={()=>setFinanceOpen(false)}/>}
       {chatJob&&<ChatDialog key={chatJob.id} job={chatJob} request={proxyDialogRequest} onClose={()=>setChatJob(null)}/>}

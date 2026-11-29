@@ -4,7 +4,7 @@ export function allocatableIpCount(proxies, now = Date.now()) {
   const ips = new Set();
   for (const proxy of proxies) {
     if (proxy.availableForBinding !== true || proxy.status !== 'active' || proxy.allocationPaused
-      || proxy.iproyal?.autoAllocationPaused || proxy.iproyal?.usageCooldownPaused) continue;
+      || proxy.iproyal?.autoAllocationPaused || proxy.iproyal?.usageCooldownPaused || proxy.reuseCooldown?.paused) continue;
     const expiresAt = Date.parse(proxy.iproyal?.expiresAt);
     if (Number.isFinite(expiresAt) && expiresAt <= now) continue;
     const ip = String(proxy.ipAddress || '').trim().toLowerCase();

@@ -18,14 +18,15 @@ function usePolicySave(node, request, onSaved) {
 
 export function ProxyAllocationControl({ node, request, onSaved, disabled }) {
   const { save, pending, error } = usePolicySave(node, request, onSaved);
-  const auto = Boolean(node.iproyal?.autoAllocationPaused);
+  const reuse = Boolean(node.reuseCooldown?.paused);
+  const auto = reuse || Boolean(node.iproyal?.autoAllocationPaused);
   return <div className="proxy-allocation-control">
     <button type="button" role="switch" className="proxy-management-switch"
       aria-label={`参与分配 · ${node.name} · #${node.id}`} aria-checked={!node.allocationPaused && !auto}
       aria-busy={pending} disabled={disabled || pending || auto}
-      title={auto ? node.iproyal?.usageCooldownPaused ? '单 IP 新增用量超限，冷却期间暂停新分配和轮转选入' : '订单余额达到阈值，巡检自动暂停新分配' : '仅影响新分配，已有绑定继续使用'}
+      title={reuse ? '距最后请求尚未满足使用冷却间隔，到期后自动恢复候选资格' : auto ? node.iproyal?.usageCooldownPaused ? '单 IP 新增用量超限，冷却期间暂停新分配和轮转选入' : '订单余额达到阈值，巡检自动暂停新分配' : '仅影响新分配，已有绑定继续使用'}
       onClick={() => save({ allocationPaused: !node.allocationPaused })}>
-      <span className="proxy-management-switch-text">{pending ? '保存中' : node.iproyal?.usageCooldownPaused ? '用量冷却' : auto ? '余额不足' : node.allocationPaused ? '暂停分配' : '允许分配'}</span>
+      <span className="proxy-management-switch-text">{pending ? '保存中' : reuse ? '使用冷却' : node.iproyal?.usageCooldownPaused ? '用量冷却' : auto ? '余额不足' : node.allocationPaused ? '暂停分配' : '允许分配'}</span>
       <span className="proxy-management-switch-track" aria-hidden="true"><span className="proxy-management-switch-thumb" /></span>
     </button>
     {node.allocationPaused && auto && <small>手动暂停已保留</small>}

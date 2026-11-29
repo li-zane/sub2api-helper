@@ -106,6 +106,12 @@ try {
   assert.deepEqual(restarted.publicSettings().proxyRotation, { enabled: true, intervalMinutes: 45, relogin: false, rotateMatched: false, rotateMismatched: true });
   const reloaded = create(); await reloaded.load();
   assert.deepEqual(reloaded.publicSettings().proxyRotation, restarted.publicSettings().proxyRotation);
+  assert.deepEqual(reloaded.publicSettings().proxyReuseCooldown, {enabled:false,days:3,degradedExtraDays:3});
+  await reloaded.save({proxyReuseCooldown:{enabled:true,days:7}});
+  await reloaded.save({proxyReuseCooldown:{degradedExtraDays:5}});
+  await assert.rejects(reloaded.save({proxyReuseCooldown:{days:-1}}), {status:400});
+  const reuseReloaded=create(); await reuseReloaded.load();
+  assert.deepEqual(reuseReloaded.publicSettings().proxyReuseCooldown,{enabled:true,days:7,degradedExtraDays:5});
   console.log("CONSOLE_SETTINGS_SERVICE_PASS serialized patches; proxy ordering; private projection; write and linked-save rollback; retry; shutdown drain; legacy reload");
 } finally {
   await fs.rm(root, { recursive: true, force: true });

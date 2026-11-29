@@ -191,6 +191,26 @@ dialog.batch-dialog.proxy-settings-dialog {
   letter-spacing: 0.03em;
 }
 
+.proxy-management-card-header .proxy-edit-trigger { margin-right: auto; }
+.proxy-card-delete {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.proxy-card-delete:hover:not(:disabled) { color: var(--danger-strong); border-color: var(--danger-line); background: var(--danger-soft); }
+.proxy-card-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 640px) { .proxy-card-delete { min-height: 44px; min-width: 44px; } }
+
 /* Band 2: Pinned Summary (Name, Active Bindings, Dates, History CTA) */
 .proxy-card-summary {
   display: grid;
@@ -915,3 +935,16 @@ dialog.batch-dialog.proxy-settings-dialog {
     transition: none;
   }
 }
+.proxy-reuse-cooldown {
+  display: grid;
+  gap: 5px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #d99a31 12%, transparent);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.proxy-reuse-cooldown strong { color: #b57a19; }

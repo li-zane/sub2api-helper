@@ -169,6 +169,22 @@ async page => {
     check(Math.max(...heights)-Math.min(...heights)<1,'mobile cards differ in height');
     await page.screenshot({path:evidence+'/proxy-card-fixed-controls-mobile.png'});
   });
+  await test('reuse-cooldown-card-explains-deadline-and-keeps-equal-heights',async()=>{
+    nodes[0].reuseCooldown={enabled:true,paused:true,days:3,extraDays:2,availableAt:'2026-12-04T00:30:00Z'};
+    nodes[0].availableForBinding=false;
+    await dialog.getByRole('button',{name:'读取代理',exact:true}).click();
+    await card.locator('.proxy-reuse-cooldown').waitFor();
+    check(await card.getByRole('switch',{name:/参与分配/}).isDisabled(),'automatic gate must disable manual enable');
+    check((await card.locator('.proxy-reuse-cooldown').innerText()).includes('追加 2 天'),'extra days not explained');
+    const heights=await dialog.locator('.proxy-management-card').evaluateAll(cards=>cards.map(el=>el.getBoundingClientRect().height));
+    check(Math.max(...heights)-Math.min(...heights)<1,'cooling card changes height');
+    await card.locator('.proxy-card-content').evaluate(el=>{el.scrollTop=0;});
+    await page.screenshot({path:evidence+'/proxy-reuse-card-mobile.png'});
+    nodes[0].reuseCooldown.paused=false;nodes[0].availableForBinding=true;
+    await dialog.getByRole('button',{name:'读取代理',exact:true}).click();
+    await card.locator('.proxy-reuse-cooldown').waitFor({state:'hidden'});
+    check(!await card.getByRole('switch',{name:/参与分配/}).isDisabled(),'expired cooldown did not restore control');
+  });
   await test('mobile-layout-controls-and-runtime-health', async () => {
     await page.setViewportSize({ width: 375, height: 812 });
     await card.scrollIntoViewIfNeeded();

@@ -174,6 +174,27 @@ try {
   assert.equal((await api('/api/sub2api/options', 'POST', {})).data.proxies[0].availableForBinding, true);
   console.log('PROXY_STATUS_API_PASS auth status-only invalid/no-op inputs stale revision inactive visible expiry preserved confirmed by read');
 
+  proxies[0].status = 'expired';
+  proxies[0].expires_at = '2020-01-01T00:00:00Z';
+  current = (await api('/api/sub2api/proxies/7')).data;
+  const expiredList = (await api('/api/sub2api/options', 'POST', { includeInactiveProxies: true })).data.proxies[0];
+  assert.equal(expiredList.status, 'expired');
+  assert.equal(expiredList.expiresAt, '2020-01-01T00:00:00.000Z');
+  const beforeExpiredWrites = writes.length;
+  assert.equal((await setStatus('active')).status, 409, 'expired node enabled before renewal');
+  delete proxies[0].expires_at;
+  assert.equal((await setStatus('active')).status, 409, 'unknown expiry enabled an expired node');
+  assert.equal(writes.length, beforeExpiredWrites, 'rejected renewal reached upstream');
+  proxies[0].expires_at = Math.floor(Date.now() / 1000) + 3600;
+  const renewed = (await api('/api/sub2api/options', 'POST', { includeInactiveProxies: true })).data.proxies[0];
+  assert.equal(renewed.expiresAt, new Date(proxies[0].expires_at * 1000).toISOString());
+  assert.equal(renewed.availableForBinding, false, 'expired status unexpectedly auto-enabled after date sync');
+  assert.equal((await setStatus('active')).status, 200, 'operator could not enable renewed expired status');
+  assert.deepEqual(writes.at(-1), { status: 'active' }, 're-enable changed connection or expiry');
+  assert.equal((await api('/api/sub2api/options', 'POST', {})).data.proxies[0].availableForBinding, true);
+  delete proxies[0].expires_at;
+  console.log('PROXY_EXPIRED_STATUS_PASS explicit status; public ISO expiry; block elapsed/unknown expiry; manual renewed enable; allocation refreshed');
+
   await setStatus('inactive', enabled.data.revision);
   assert.equal((await api('/api/sub2api/proxies/7', 'DELETE', {}, false)).status, 403);
   const remove = (revision = current.revision) => api('/api/sub2api/proxies/7', 'DELETE', { revision });

@@ -10,6 +10,7 @@ import { DEFAULT_WEB_SESSION_MONITOR, normalizeWebSessionMonitor } from "./web-s
 import { normalizeFingerprintSettings } from "./model-fingerprint.mjs";
 import { normalizeCodexAuthMode } from "./sub2api-oauth.mjs";
 import { DEFAULT_PROXY_ROTATION, normalizeProxyRotation } from "../shared/proxy-rotation-settings.mjs";
+import { DEFAULT_PROXY_REUSE_COOLDOWN, normalizeProxyReuseCooldown } from "../shared/proxy-reuse-settings.mjs";
 
 const DEFAULT_MAX_ACTIVE_JOBS = 4;
 const MAX_ACTIVE_JOBS_LIMIT = 20;
@@ -102,6 +103,7 @@ export function createConsoleSettings({
     taskAutoActions: Object.create(null), overloadAutoCooldownSettings: { ...DEFAULT_OVERLOAD_COOLDOWN },
     webSessionMonitorSettings: { ...DEFAULT_WEB_SESSION_MONITOR },
     proxyRotation: { ...DEFAULT_PROXY_ROTATION },
+    proxyReuseCooldown: { ...DEFAULT_PROXY_REUSE_COOLDOWN },
   };
   let current = defaults, writes = Promise.resolve(), closed = false;
   const pendingTaskSteps = new Map();
@@ -137,6 +139,7 @@ export function createConsoleSettings({
         overloadAutoCooldownSettings: normalizeOverloadCooldown(saved.overloadAutoCooldown),
         webSessionMonitorSettings: normalizeWebSessionMonitor(saved.webSessionMonitor),
         proxyRotation: normalizeProxyRotation(saved.proxyRotation),
+        proxyReuseCooldown: normalizeProxyReuseCooldown(saved.proxyReuseCooldown),
         monitoringSettings: normalizeSavedMonitoring(saved, monitoringDefaults),
       };
     } catch (error) {
@@ -208,6 +211,7 @@ export function createConsoleSettings({
       normalize("monitoring", value => normalizeMonitoring(value, previous.monitoringSettings), "monitoringSettings");
       merge("webSessionMonitor", "webSessionMonitorSettings", normalizeWebSessionMonitor, "WebSession 巡检设置必须为对象");
       merge("proxyRotation", "proxyRotation", normalizeProxyRotation, "IP 轮换设置必须是对象");
+      merge("proxyReuseCooldown", "proxyReuseCooldown", normalizeProxyReuseCooldown, "IP 使用冷却设置必须是对象");
       let fingerprint = null;
       if (has("modelFingerprint")) {
         if (!object(patch.modelFingerprint)) throw errorWithStatus(400, "降智检测默认规则必须为对象");

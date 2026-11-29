@@ -67,6 +67,27 @@ async page => {
     check((await api()).proxyRotation.intervalMinutes===75, 'newer interval overwritten');
     d = await open();
   });
+  await test('IP-reuse-cooldown-persists-and-keeps-concurrent-days',async()=>{
+    const section=d.locator('section[aria-labelledby="proxy-reuse-title"]');
+    check(!await section.getByRole('checkbox',{name:'启用 IP 使用冷却',exact:true}).isChecked(),'default must be off');
+    check(await section.locator('#proxy-reuse-days').isDisabled(),'off state should disable days');
+    await section.getByRole('checkbox',{name:'启用 IP 使用冷却',exact:true}).check();
+    await section.locator('#proxy-reuse-days').fill('7');
+    await section.locator('#proxy-reuse-extra-days').fill('5');
+    await section.scrollIntoViewIfNeeded();await page.screenshot({path:evidence+'/proxy-reuse-settings-desktop.png'});
+    const payload=await save(d);
+    check(JSON.stringify(payload)===JSON.stringify({proxyReuseCooldown:{enabled:true,days:7,degradedExtraDays:5}}),'incorrect cooldown patch');
+    d=await open();check(await d.locator('#proxy-reuse-days').inputValue()==='7','days lost');
+    await api({proxyReuseCooldown:{days:9}});
+    await d.locator('#proxy-reuse-extra-days').fill('2');
+    const patch=await save(d);check(JSON.stringify(patch)===JSON.stringify({proxyReuseCooldown:{degradedExtraDays:2}}),'concurrent overwrite');
+    check((await api()).proxyReuseCooldown.days===9,'newer server days lost');
+    d=await open();await page.setViewportSize({width:375,height:812});
+    await d.locator('#proxy-reuse-title').scrollIntoViewIfNeeded();
+    check(await d.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'mobile horizontal overflow');
+    await page.screenshot({path:evidence+'/proxy-reuse-settings-mobile.png'});
+    await page.setViewportSize({width:1440,height:1000});
+  });
   await test('folded-concurrency-keeps-edits-and-validates-before-request',async()=>{
     const details=d.locator('.task-overload-advanced'),summary=details.locator('summary');await summary.focus();await page.keyboard.press('Enter');
     await details.locator('#monitor-overloadCooldownConcurrency').fill('0');const before=await page.evaluate(()=>window.fixtureTaskSettingWrites.length);await d.getByRole('button',{name:'保存设置',exact:true}).click();check(await page.evaluate(()=>window.fixtureTaskSettingWrites.length)===before,'invalid value sent');

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ProxyTimeline } from './proxy-timeline.mjs';
+import { ProxyReuseActivity } from './proxy-reuse-activity.mjs';
 
 const stamp = value => typeof value === "string" ? Date.parse(value) : NaN;
 const identity = account => createHash("sha256").update(account).digest("hex");
@@ -31,6 +32,8 @@ export class ProxyActivity {
       FROM proxy_account_history WHERE pool=? GROUP BY ip`);
     this.accountHistory = db.prepare("SELECT ip,last_request FROM proxy_account_history WHERE pool=? AND account=?");
     this.timeline = new ProxyTimeline(db);
+    this.seenBinding = db.prepare('SELECT 1 FROM proxy_binding_periods WHERE pool=? AND ref=? LIMIT 1');
+    this.reuse = new ProxyReuseActivity(db);
   }
 
   noteBinding(pool, ip, email) {
@@ -39,6 +42,12 @@ export class ProxyActivity {
       this.pairs.run(pool, ip, account, null);
       this.timeline.remember(pool, account, email);
     }
+  }
+
+  noteUse(pool, ip, email, at = Date.now()) {
+    if (!pool || !ip || !email || !Number.isSafeInteger(at) || at < 0) return;
+    this.noteBinding(pool, ip, email);
+    this.pairs.run(pool, ip, identity(email.toLowerCase()), at);
   }
 
   observe(pool, sequence, rows, observedAt, localBindings = [], ips = []) {
@@ -60,7 +69,8 @@ export class ProxyActivity {
         // A first snapshot may backfill a request after both last configuration
         // changes. An observed move starts a new window at observation time.
         const lastChange = Math.max(stamp(accountUpdatedAt), stamp(proxyUpdatedAt));
-        const initialSince = !old && Number.isFinite(lastChange) && lastChange <= observedAt ? lastChange : observedAt;
+        const seenBefore = !old && this.seenBinding.get(pool, `remote:${remote}`);
+        const initialSince = !old && !seenBefore && Number.isFinite(lastChange) && lastChange <= observedAt ? lastChange : observedAt;
         const since = same ? old.since : initialSince;
         if (!same) this.bind.run(pool, remote, account, ip, since);
         const request = stamp(lastUsedAt);

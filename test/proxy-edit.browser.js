@@ -277,6 +277,27 @@ async page => {
       { id: 8, body: { status: 'active', revision: revision(8, 'inactive') } },
     ]), 'status writes were duplicated or included connection fields');
   });
+  await test('expired-state-shows-explicit-label-and-can-enable-only-after-renewal', async () => {
+    const node = nodes.find(node => node.id === 9);
+    const card = parent.locator('.proxy-management-card').filter({ hasText: 'Solo node' });
+    const toggle = card.getByRole('switch', { name: /代理启用状态/ });
+    node.status = 'expired'; node.expiresAt = '2020-01-01T00:00:00Z';
+    await parent.getByRole('button', { name: '读取代理', exact: true }).click();
+    await card.getByText('已过期', { exact: true }).waitFor();
+    check(await card.getByText('状态未知', { exact: true }).count() === 0, 'expired was classified unknown');
+    check(await toggle.isDisabled(), 'elapsed expiry can be enabled');
+    check((await toggle.getAttribute('title')).includes('续期'), 'expired action lacks explanation');
+    node.expiresAt = new Date(Date.now() + 3600000).toISOString();
+    await parent.getByRole('button', { name: '读取代理', exact: true }).click();
+    await toggle.waitFor();
+    await page.waitForFunction(() => [...document.querySelectorAll('.proxy-management-card')].find(el => el.textContent.includes('Solo node'))?.querySelector('[aria-label^="代理启用状态"]')?.disabled === false);
+    check((await toggle.getAttribute('title')).includes('点击恢复启用'), 'renewed expiry action unclear');
+    await toggle.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: evidence + '/expired-renewed-desktop.png' });
+    await toggle.click();
+    await card.getByText('已启用', { exact: true }).waitFor();
+    check(statusWrites.at(-1).id === 9 && statusWrites.at(-1).body.status === 'active', 'wrong renewed IP submitted');
+  });
   await test('single-node-mobile-dark-layout-and-keyboard-dismissal', async () => {
     await parent.getByRole('button', { name: '编辑代理 203.0.113.9', exact: true }).click();
     await dialog.getByLabel('代理名称 *', { exact: true }).waitFor();
@@ -334,6 +355,51 @@ async page => {
     check(await parent.getByText('Updated SOCKS', { exact: true }).count() === 0, 'deleted node is still rendered');
     check(errors.length === 0, errors.join('; '));
     check(consoleIssues.length === 0, consoleIssues.join('; '));
+  });
+  await test('card-delete-opens-directly-and-read-retry-keeps-confirmation-safe', async () => {
+    const card = parent.getByRole('article', { name: '代理 IP 203.0.113.9', exact: true });
+    const trigger = card.getByRole('button', { name: '删除代理 203.0.113.9', exact: true });
+    const confirm = page.getByRole('dialog', { name: '删除代理', exact: true });
+    const before = deletes.length;
+    failRead = true;
+    await trigger.click();
+    await confirm.getByRole('alert').getByText('fixture read unavailable').waitFor();
+    check(await dialog.count() === 0, 'card deletion opened the edit form');
+    check(await confirm.getByRole('button', { name: '确认删除' }).isDisabled(), 'delete enabled without latest revision');
+    failRead = false;
+    await confirm.getByRole('button', { name: '重新读取' }).click();
+    await confirm.getByRole('button', { name: '确认删除' }).waitFor();
+    await confirm.getByRole('button', { name: '取消', exact: true }).click();
+    await confirm.waitFor({ state: 'hidden' });
+    check(await trigger.evaluate(el => document.activeElement === el), 'cancel did not restore card focus');
+    check(deletes.length === before, 'read/cancel deleted a proxy');
+  });
+  await test('card-delete-preserves-referenced-IP-and-removes-only-confirmed-IP', async () => {
+    const card = parent.getByRole('article', { name: '代理 IP 203.0.113.9', exact: true });
+    const trigger = card.getByRole('button', { name: '删除代理 203.0.113.9', exact: true });
+    const confirm = page.getByRole('dialog', { name: '删除代理', exact: true });
+    const before = deletes.length;
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.locator('.toast-dismiss').evaluateAll(buttons => buttons.forEach(button => button.click()));
+    await card.scrollIntoViewIfNeeded();
+    await trigger.scrollIntoViewIfNeeded();
+    const box = await trigger.boundingBox();
+    check(box && box.height >= 44 && box.width >= 44 && box.x + box.width <= 375, 'mobile delete target clipped or too small');
+    await page.screenshot({ path: evidence + '/card-delete-mobile.png' });
+    await trigger.click();
+    await confirm.getByText('Solo node', { exact: true }).waitFor();
+    rejectDelete = true;
+    await confirm.getByRole('button', { name: '确认删除' }).click();
+    await confirm.getByRole('alert').getByText('号池仍有账号使用此代理，请先更换绑定').waitFor();
+    check(nodes.some(node => node.id === 9), 'failed delete removed target');
+    await page.screenshot({ path: evidence + '/card-delete-confirm-mobile.png' });
+    rejectDelete = false;
+    await confirm.getByRole('button', { name: '确认删除' }).click();
+    await confirm.waitFor({ state: 'hidden' });
+    await card.waitFor({ state: 'hidden' });
+    check(nodes.some(node => node.id === 7), 'delete removed another proxy');
+    check(deletes.length === before + 2 && deletes.slice(before).every(d => d.id === 9 && d.body.revision === revision(9)), 'card delete omitted current revision or used wrong IP');
+    check(errors.length === 0 && consoleIssues.length === 0, errors.concat(consoleIssues).join('; '));
   });
   return { passed: results.filter(result => result.passed).length, total: results.length, results,
     metrics: { url: page.url(), title: await page.title(), viewports: ['1440x1000', '375x812'], pageErrors: errors.length, consoleIssues,

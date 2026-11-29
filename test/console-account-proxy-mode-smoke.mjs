@@ -533,6 +533,37 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   assert.equal((await fetch(`${base}/api/jobs/${otherJob.id}/proxy-history?ip=${replacement.ip_address}`, { headers })).status, 404, 'detail belongs to the selected account history');
   console.log('ACCOUNT_IP_HISTORY_PASS authenticated; shared-exit dedupe; manual and automatic switching; deleted proxy; restart; account isolation');
 
+  // Request history gates both explicit binding and the real rotation worker.
+  assert.equal((await post('/api/task-settings', {proxyReuseCooldown:{enabled:true,days:3,degradedExtraDays:2},proxyRotation:rotation})).status,200);
+  await stopConsole();
+  const reuseDb = new DatabaseSync(path.join(output,'helper-operations.sqlite'));
+  const usedAt=Date.now();
+  seedCities(reuseDb,backend,proxies);
+  for(const node of proxies) reuseDb.prepare('INSERT OR REPLACE INTO proxy_account_history VALUES(?,?,?,?)').run(backend,node.ip_address,'reuse-fixture',usedAt);
+  reuseDb.prepare('INSERT OR REPLACE INTO proxy_rotation_due VALUES(?,?,?,?)').run(backend,rotationAccountKey,JSON.stringify(rotation),0);
+  reuseDb.close();
+  const beforeReuseWrites=accountUpdates.length,beforeReuseLogins=(await readTrace()).length;
+  await startConsole();
+  const reuseRead=new DatabaseSync(path.join(output,'helper-operations.sqlite'),{readOnly:true});
+  try { await waitFor(()=>reuseRead.prepare('SELECT due FROM proxy_rotation_due WHERE pool=? AND account=?').get(backend,rotationAccountKey)?.due>0); }
+  finally { reuseRead.close(); }
+  assert.equal((await page()).jobs.find(j=>j.id===target.id).assignedProxyId,8);
+  assert.equal(accountUpdates.length,beforeReuseWrites,'cooling exits never cause automatic rebind');
+  assert.equal((await readTrace()).length,beforeReuseLogins);
+  let reuseOptions=await post('/api/sub2api/options',{config:{baseUrl:sub2Url,adminApiKey:'fixture-key'},includeInactiveProxies:true});
+  assert(reuseOptions.body.proxies.every(p=>p.reuseCooldown.paused && !p.availableForBinding));
+  response=await post(bindingRoute,{proxyId:7,relogin:false});
+  assert.equal(response.status,409,JSON.stringify(response.body));
+  assert.equal((await post('/api/task-settings',{proxyRotation:{enabled:false}})).status,200);
+  response=await post('/api/jobs',{email:'reuse-blocked@example.com'});
+  assert.equal(response.status,409,'new allocation rejected while all exits cool');
+  assert.equal((await post('/api/task-settings',{proxyReuseCooldown:{enabled:false}})).status,200);
+  response=await post(bindingRoute,{proxyId:7,relogin:false});
+  assert.equal(response.status,202,JSON.stringify(response.body));
+  assert.equal(response.body.job.assignedProxyId,7,'disabling restores candidate without re-login');
+  assert.equal((await readTrace()).length,beforeReuseLogins);
+  console.log('PROXY_REUSE_HTTP_PASS persisted cooldown; real scheduler skip; existing binding retained; manual rebind blocked; new allocation blocked; disable restores eligibility');
+
   // Remote OAuth must also pin a matching global proxy, even when direct fallback is enabled.
   await fs.writeFile(failLogin, "1");
   const globalProxy = `http://b:secret-b@${proxies[2].host}:${proxies[2].port}`;

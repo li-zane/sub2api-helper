@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { reportProxyRequest } from './proxy-request-usage.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_SCRIPT = path.join(__dirname, "tls_transport.py");
@@ -213,6 +214,7 @@ export class TlsFingerprintTransport {
     for (;;) {
       try {
         result = await this.send(request);
+        if (this.hasConfiguredProxy()) reportProxyRequest(this.configuredProxy);
         const actualProfile = String(result?.profile || "");
         if (/^chrome\d+[a-z]?$/i.test(actualProfile)) {
           this.profile = actualProfile;

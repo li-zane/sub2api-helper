@@ -117,6 +117,9 @@ export function createProxyEditor({ request }) {
       const status = body?.status;
       if (status !== 'active' && status !== 'inactive') throw error(400, '请选择启用或停用');
       return mutate(config, id, body, '切换状态', async current => {
+        if (status === 'active' && current.status === 'expired' && !(proxyExpiryTime(current.expires_at) > Date.now())) {
+          throw error(409, '代理已过期，请续期并同步有效期后再启用');
+        }
         if (current.status === status) return publicEdit(config, current);
         let saved;
         try {

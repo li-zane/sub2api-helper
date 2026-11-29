@@ -12,7 +12,7 @@ function settingsPatch(next, previous, nested) {
 }
 
 export function taskSettingsPatch(next, previous) {
-  return settingsPatch(next, previous, ["monitoring", "webSessionMonitor", "overloadAutoCooldown", "proxyRotation"]);
+  return settingsPatch(next, previous, ["monitoring", "webSessionMonitor", "overloadAutoCooldown", "proxyRotation", "proxyReuseCooldown"]);
 }
 
 export function fingerprintSettingsPatch(next, previous) {

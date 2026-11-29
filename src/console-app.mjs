@@ -4,6 +4,8 @@ import { generateAccountPassword } from "./account-password.mjs";
 import { appendAccountLogResult, beginAccountLogOperation, finishAccountLogOperation, restoreAccountLogOperation, readAccountLogEntries, markAccountLogSms } from "./account-log-entries.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import { proxyReuseCooldown } from '../shared/proxy-reuse-settings.mjs';
+import { onProxyRequestUsed, proxyRouteKey } from './proxy-request-usage.mjs';
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -231,7 +233,20 @@ export function createConsoleApp(options = {}) {
   const book = new OperationsBook(path.join(OUTPUT_ROOT, "helper-operations.sqlite"));
   let proxyObservationSequence = 0;
   const poolKey = config => String(config?.baseUrl || "").trim().replace(/\/+$/, "");
-  const allocationBlocked = (config, id) => book.isBlocked(poolKey(config), id) || iproyal.isBlocked(monitorBackendIdentity(config), id);
+  function proxyReuseState(config, proxyOrId) {
+    const backend = monitorBackendIdentity(config);
+    const proxy = typeof proxyOrId === 'object' ? proxyOrId
+      : publicProxyCatalog.backend === backend ? publicProxyCatalog.proxies.get(Number(proxyOrId)) : null;
+    const ip = proxy && (proxy.detectedIpAddress || proxyHistoryIp(config, proxy));
+    const settings = consoleSettings.current.proxyReuseCooldown;
+    if (!ip && settings.enabled) return { ...proxyReuseCooldown(settings), paused: true, reason: 'unknown-ip' };
+    return proxyReuseCooldown(settings, ip ? book.proxyActivity.reuse.read(backend, ip) : {});
+  }
+  const allocationBlocked = (config, proxyOrId, reuseState = null) => {
+    const id = typeof proxyOrId === 'object' ? proxyOrId?.id : proxyOrId;
+    if (!Number.isSafeInteger(Number(id)) || Number(id) <= 0) return false;
+    return book.isBlocked(poolKey(config), id) || iproyal.isBlocked(monitorBackendIdentity(config), id) || (reuseState || proxyReuseState(config, proxyOrId)).paused;
+  };
   const inspectionPaused = email => book.paused(accountLoginEmails.key(email));
   let financeWork, financeTimer;
   function refreshFinance(settle=false) {
@@ -411,6 +426,15 @@ export function createConsoleApp(options = {}) {
     accounts: new Map(),
   };
   let publicProxyCatalog = { backend: null, proxies: new Map() };
+  const stopProxyUsage = onProxyRequestUsed(({route}) => {
+    if (shuttingDown || !sub2ApiSettingsConfig) return;
+    for (const job of jobs.values()) {
+      if (!job.deleted && !job.proxyFallbackActive && job.assignedProxyId && job.boundIp && route === proxyRouteKey(job.proxyUrl)) {
+        const proxy = publicProxyCatalog.backend === monitorBackendIdentity(sub2ApiSettingsConfig) ? publicProxyCatalog.proxies.get(Number(job.assignedProxyId)) : null;
+        book.proxyActivity.noteUse(monitorBackendIdentity(sub2ApiSettingsConfig), proxy?.detectedIpAddress || job.boundIp, accountLoginEmails.key(job.email));
+      }
+    }
+  });
   let mailRequestConfig = { method: "GET", url: null, headers: {} };
   const sub2ApiRequestControllers = new Set();
   const sub2ApiRequestPromises = new Set();
@@ -1496,15 +1520,18 @@ export function createConsoleApp(options = {}) {
       }
       sendJson(res, 200, {
         groups: groupPayload,
-        proxies: [...proxiesById.values()].map((proxy) => ({
+        proxies: [...proxiesById.values()].map((proxy) => {
+          const reuseCooldown = proxyReuseState(config, proxy);
+          return {
           ...publicSub2ApiProxy(proxy, config),
           iproyal: iproyal.lookup(monitorBackendIdentity(config), addressOf(proxy)) ?? undefined,
           ...book.policy(poolKey(config),proxy.id,proxyIpKey(proxy)),
           historicalAccountCount: activity.get(proxyHistoryIp(config, proxy))?.historicalAccountCount ?? (listing.complete ? 0 : null),
-          lastRequestAt: activity.get(proxyHistoryIp(config, proxy))?.lastRequestAt ?? null,
+          lastRequestAt: reuseCooldown.lastUsedAt,
+          reuseCooldown,
           accountCount: proxyCounts.get(proxyIpKey(proxy)) || 0,
-          availableForBinding: Boolean(proxy.url) && !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config,proxy.id),
-        })),
+          availableForBinding: Boolean(proxy.url) && !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config,proxy,reuseCooldown),
+        }; }),
         directAccountCount,
         directIp: directPublicIp.peek(),
       });
@@ -2684,6 +2711,15 @@ export function createConsoleApp(options = {}) {
     job.child = child;
 
     child.on("message", (message) => {
+      if (message?.type === 'proxy-request-used') {
+        if (job.runId === runId && job.child === child && !job.proxyFallbackActive && job.assignedProxyId && job.boundIp
+          && message.route === proxyRouteKey(job.proxyUrl) && sub2ApiSettingsConfig) {
+          const proxy = publicProxyCatalog.backend === monitorBackendIdentity(sub2ApiSettingsConfig) ? publicProxyCatalog.proxies.get(Number(job.assignedProxyId)) : null;
+          const ip = proxy?.detectedIpAddress || job.boundIp;
+          book.proxyActivity.noteUse(monitorBackendIdentity(sub2ApiSettingsConfig), ip, accountLoginEmails.key(job.email));
+        }
+        return;
+      }
       if (!options.phasedProxy || job.runId !== runId || job.child !== child || !isActive(job.status)) return;
       if (message?.type === "web-proxy-phase") { job.runProxyFixed = message.fixed === true; return; }
       if (message?.type !== "codex-proxy-request" || typeof message.id !== "string") return;
@@ -6749,10 +6785,13 @@ export function createConsoleApp(options = {}) {
     const proxyIds = [...new Set([...profileState.profiles.values()]
       .map((profile) => Number(profile.proxyId))
       .filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (proxyIds.length) await refreshProxyReuseActivity(config);
     for (const proxyId of proxyIds) {
       if (shuttingDown) return;
       const target = await resolveSub2ApiProxyFallback(config, proxyId);
-      if (target === proxyId || allocationBlocked(config,Number(target))) continue;
+      const targetState = Number(target) > 0 ? await getSub2ApiProxyState(config, Number(target)) : null;
+      const targetProxy = targetState?.proxy ? normalizeSub2ApiProxyList([targetState.proxy])[0] : Number(target);
+      if (target === proxyId || allocationBlocked(config,targetProxy)) continue;
       for (const account of accounts) {
         const accountId = normalizeSub2ApiAccountId(account?.id);
         if (accountSyncBlocked(account)) continue;
@@ -7036,8 +7075,13 @@ export function createConsoleApp(options = {}) {
     }
     if (consoleSettings.current.accountProxyMode !== "sub2api") {
       const fields=sub2ApiProxyFields(accountConfig);
-      if(fields.proxy_id && allocationBlocked(accountConfig.baseUrl?accountConfig:sub2ApiSettingsConfig,Number(fields.proxy_id))
-         && Number(remoteAccount.proxy_id)!==Number(fields.proxy_id) && Number(findJobByEmail(email)?.assignedProxyId)!==Number(fields.proxy_id)) throw httpError(409,"方案代理已停止新分配");
+      if(fields.proxy_id && Number(remoteAccount.proxy_id)!==Number(fields.proxy_id) && Number(findJobByEmail(email)?.assignedProxyId)!==Number(fields.proxy_id)) {
+        const config = accountConfig.baseUrl ? accountConfig : sub2ApiSettingsConfig;
+        await refreshProxyReuseActivity(config);
+        const state = consoleSettings.current.proxyReuseCooldown.enabled ? await getSub2ApiProxyState(config, Number(fields.proxy_id)) : null;
+        const proxy = state?.proxy ? normalizeSub2ApiProxyList([state.proxy])[0] : Number(fields.proxy_id);
+        if (allocationBlocked(config,proxy)) throw httpError(409,"方案代理处于冷却或已停止新分配");
+      }
       return fields;
     }
     const job = findJobByEmail(email);
@@ -8151,6 +8195,7 @@ export function createConsoleApp(options = {}) {
   }
 
   function publicSub2ApiProxy(proxy, config = sub2ApiSettingsConfig) {
+    const expiresAt = proxyExpiryTime(proxy.expires_at);
     return {
       id: proxy.id,
       name: proxy.name,
@@ -8159,6 +8204,7 @@ export function createConsoleApp(options = {}) {
       port: proxy.port,
       ipAddress: proxy.ipAddress,
       status: proxy.status,
+      expiresAt: Number.isFinite(expiresAt) ? new Date(expiresAt).toISOString() : null,
       ...proxyDiagnostics.summary(monitorBackendIdentity(config), proxy),
     };
   }
@@ -8239,7 +8285,8 @@ export function createConsoleApp(options = {}) {
     if (mode === "fixed") {
       const proxyId = normalizeStoredProxyId(jobSub2ApiProxyConfig(job)?.proxyId);
       const proxy = (await listSub2ApiProxies()).find((item) => item.id === proxyId);
-      if (allocationBlocked(sub2ApiSettingsConfig,proxyId) && Number(job.assignedProxyId)!==proxyId) throw httpError(409,"此代理已停止新分配");
+      await refreshProxyReuseActivity(sub2ApiSettingsConfig);
+      if (allocationBlocked(sub2ApiSettingsConfig,proxy || proxyId) && Number(job.assignedProxyId)!==proxyId) throw httpError(409,"此代理处于冷却或已停止新分配");
       if (!proxy?.url || isSub2ApiProxyExpired(proxy)) throw httpError(409, "当前方案指定的代理已失效，原绑定保持不变");
       return proxy;
     }
@@ -8269,7 +8316,8 @@ export function createConsoleApp(options = {}) {
   }
 
   async function saveJobProxyBinding(job, proxy) {
-    if(proxy && allocationBlocked(sub2ApiSettingsConfig,proxy.id) && Number(job.assignedProxyId)!==proxy.id) {
+    if (proxy && Number(job.assignedProxyId) !== proxy.id) await refreshProxyReuseActivity(sub2ApiSettingsConfig);
+    if(proxy && allocationBlocked(sub2ApiSettingsConfig,proxy) && Number(job.assignedProxyId)!==proxy.id) {
       const state=getSub2ApiAccountStatusForJob(job);if(!(state.proxyIds||[]).map(Number).includes(proxy.id))throw httpError(409,"此代理已停止新分配，原绑定保持不变");
     }
     job.authorizationProxySelected = true;
@@ -8335,7 +8383,7 @@ export function createConsoleApp(options = {}) {
     }
     const available = proxy => {
       const expiry = Date.parse(iproyal.lookup(backend, proxyIpKey(proxy))?.expiresAt);
-      return proxy.url && !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config, proxy.id)
+      return proxy.url && !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config, proxy)
         && (!Number.isFinite(expiry) || expiry > Date.now());
     };
     proxyDiagnostics.enqueue(backend, proxies.filter(available));
@@ -8381,7 +8429,7 @@ export function createConsoleApp(options = {}) {
       if ((proxyId && previous.length === 1 && previous[0] === proxyId) || (!proxyId && !previous.length)) {
         throw httpError(409, "请选择一个不同的绑定");
       }
-      if (proxyId && allocationBlocked(config,proxyId) && !previous.includes(proxyId)) throw httpError(409,"所选代理已停用新分配");
+      if (proxyId && allocationBlocked(config,proxy || proxyId) && !previous.includes(proxyId)) throw httpError(409,"所选代理处于冷却或已停用新分配");
       if (proxyId && (!proxy?.url || isSub2ApiProxyExpired(proxy))) throw httpError(409, "所选代理已不可用，请重新选择");
       if (monitorBackendIdentity(config) !== monitorBackendIdentity(sub2ApiSettingsConfig)) throw httpError(409, "号池后端已变化，请重新选择");
       if (automatic && (!current() || !rotationEligible(job, consoleSettings.current.proxyRotation, true))) return false;
@@ -8545,6 +8593,15 @@ export function createConsoleApp(options = {}) {
     return confirmedExit(proxyDiagnostics.get(monitorBackendIdentity(config), proxy))?.ip || proxyIpKey(proxy);
   }
 
+  async function refreshProxyReuseActivity(config, proxies = null) {
+    if (!consoleSettings.current.proxyReuseCooldown.enabled) return;
+    const sequence = ++proxyObservationSequence;
+    const listing = await listSub2ApiAccounts(config, { withMeta: true });
+    if (!listing.complete) throw httpError(409, '号池账号列表不完整，已停止新分配');
+    const catalog = proxies || normalizeSub2ApiProxyList(await listAllSub2ApiProxies(requestSub2Api, config));
+    observePoolBindings(config, sequence, listing.accounts, new Map(catalog.map(p => [p.id, p])));
+  }
+
   function observePoolBindings(config, sequence, accounts, proxiesById) {
     const pool = monitorBackendIdentity(config);
     const rows = [];
@@ -8608,6 +8665,7 @@ export function createConsoleApp(options = {}) {
     const run = accountProxyAssignmentPromise.catch(() => {}).then(async () => {
       const config = sub2ApiSettingsConfig;
       if (!config?.baseUrl || !config?.adminApiKey) throw httpError(409, "请先配置 Sub2API 后端和管理员 API Key");
+      const observation = ++proxyObservationSequence;
       const allProxies = await listSub2ApiProxies(config);
       const allProxiesById = new Map(allProxies.map((proxy) => [proxy.id, proxy]));
       const proxies = allProxies.filter((proxy) => proxy.url && !isSub2ApiProxyExpired(proxy));
@@ -8621,6 +8679,7 @@ export function createConsoleApp(options = {}) {
       const targets = new Set(accounts.map((account) => String(account.email || "").toLowerCase()));
       const listing = await listSub2ApiAccounts(config, { withMeta: true });
       if (!listing.complete) throw httpError(409, "Sub2API 账号列表不完整，已停止代理分配");
+      observePoolBindings(config, observation, listing.accounts, allProxiesById);
       const proxyById = new Map(proxies.map((proxy) => [proxy.id, proxy]));
       const backend = monitorBackendIdentity(config);
       for (const [email, reservation] of accountProxyReservations) {
@@ -8697,7 +8756,7 @@ export function createConsoleApp(options = {}) {
         const previousIp = previousProxy ? proxyIpKey(previousProxy) : null;
         const alternatives = [...ipGroups.values()].filter((group) => !reassign || !previousIp || group.ip !== previousIp);
         if (reassign && previousIp && !alternatives.length) throw httpError(409, `${account.email} 当前 Sub2API 代理没有不同的出口 IP`);
-        const allow=p=>!allocationBlocked(config,p.id);
+        const allow=p=>!allocationBlocked(config,p);
         const candidates = alternatives.filter(g=>g.proxies.some(allow));
         if(!candidates.length)throw httpError(409,"没有允许新分配的代理；现有绑定保持不变");
         candidates.sort((left, right) => left.accountCount - right.accountCount || left.ip.localeCompare(right.ip));
@@ -12019,6 +12078,7 @@ export function createConsoleApp(options = {}) {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       shuttingDown = true;
+      stopProxyUsage();
       clearTimeout(financeTimer);
       await iproyal.stop();
       await proxyRotation.stop();

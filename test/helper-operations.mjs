@@ -36,6 +36,8 @@ try {
   b.proxyActivity.observe(pool, 5, [], t + 6000);
   const backfill = { ...row, ip: '192.0.2.30', lastUsedAt: used, accountUpdatedAt: added, proxyUpdatedAt: before };
   b.proxyActivity.observe(pool, 6, [backfill], t + 7000);
+  assert.equal(b.proxyActivity.byIp(pool).get(backfill.ip).lastRequestAt, null, 'a returning row cannot attribute requests from before the observed move');
+  b.proxyActivity.observe(pool, 7, [backfill, { ...backfill, id: 12 }], t + 7500);
   assert.equal(b.proxyActivity.byIp(pool).get(backfill.ip).lastRequestAt, used);
   assert.equal(b.proxyActivity.byIp("other-backend").size, 0);
   const accountIps = [
@@ -46,7 +48,7 @@ try {
   assert.deepEqual(b.proxyActivity.byAccount(pool, acct.toUpperCase()), accountIps);
   b.proxyActivity.noteBinding(pool, "192.0.2.40", "renamed@example.test");
   b.proxyActivity.noteBinding(pool, row.ip, "renamed@example.test");
-  b.proxyActivity.observe(pool, 7, [{ ...row, id: 99, email: "unrelated@example.test", ip: "192.0.2.99" }], t + 8000);
+  b.proxyActivity.observe(pool, 8, [{ ...row, id: 99, email: "unrelated@example.test", ip: "192.0.2.99" }], t + 8000);
   assert.deepEqual(b.proxyActivity.byAccount(pool, acct), accountIps, "remote deletion keeps only this account's history");
   assert.deepEqual(b.proxyActivity.byAccount(pool, [acct, "renamed@example.test", acct]), [
     ...accountIps, { ipAddress: "192.0.2.40", lastRequestAt: null },

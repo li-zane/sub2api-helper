@@ -12,6 +12,7 @@ import { HelpTip } from "./help-tip.jsx";
 import { CustomSelect } from "./custom-select.jsx";
 import { CodexCliUaSettings } from "./codex-cli-ua-settings.jsx";
 import { DEFAULT_PROXY_ROTATION, normalizeProxyRotation } from "../../shared/proxy-rotation-settings.mjs";
+import { DEFAULT_PROXY_REUSE_COOLDOWN, normalizeProxyReuseCooldown } from '../../shared/proxy-reuse-settings.mjs';
 
 const DEFAULT_TASK_AUTO_ACTION_OPTIONS = [
   { value: "authorize-codex", label: "Codex 授权" },
@@ -43,6 +44,7 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
   const [webMonitor, setWebMonitor] = useState(() => ({ enabled: settings.webSessionMonitor?.enabled === true, autoRelogin: settings.webSessionMonitor?.autoRelogin !== false, intervalMinutes: String(settings.webSessionMonitor?.intervalMinutes || 15), retryMinutes: String(settings.webSessionMonitor?.retryMinutes || 60) }));
   const [accountProxyMode, setAccountProxyMode] = useState(() => ["sub2api", "plan"].includes(settings.accountProxyMode) ? settings.accountProxyMode : "global");
   const [rotation, setRotation] = useState(() => ({ ...DEFAULT_PROXY_ROTATION, ...settings.proxyRotation }));
+  const [reuse, setReuse] = useState(() => ({ ...DEFAULT_PROXY_REUSE_COOLDOWN, ...settings.proxyReuseCooldown }));
   const [codexAuthMode, setCodexAuthMode] = useState(() => settings.codexAuthMode || "local");
   const [autoRows, setAutoRows] = useState(() => taskAutoActionRows(settings.autoActions));
   const [saving, setSaving] = useState(false);
@@ -81,6 +83,7 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     setMonitoring(Object.fromEntries(TASK_SETTINGS_MONITOR_FIELDS.map(field => [field.key, String(field.default)])));
     setAccountProxyMode("global");
     setRotation({ ...DEFAULT_PROXY_ROTATION });
+    setReuse({ ...DEFAULT_PROXY_REUSE_COOLDOWN });
     setCodexAuthMode("local");
     setError("");
   }
@@ -142,9 +145,11 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
       setError("WebSession 检测间隔需为 1–1440 分钟，重登重试间隔需为 15–1440 分钟");
       return;
     }
-    let monitoringValues, proxyRotation;
+    let monitoringValues, proxyRotation, proxyReuseCooldown;
     try {
       proxyRotation = normalizeProxyRotation({ ...rotation, intervalMinutes: Number(rotation.intervalMinutes) });
+      if (![reuse.days, reuse.degradedExtraDays].every(value => String(value).trim())) throw Error('请填写 IP 使用冷却天数');
+      proxyReuseCooldown = normalizeProxyReuseCooldown({ ...reuse, days: Number(reuse.days), degradedExtraDays: Number(reuse.degradedExtraDays) });
       if (Object.values(monitoring).some(value => !String(value).trim())) throw new Error("请填写全部自动监控参数");
       const normalized = normalizeMonitoring(
         Object.fromEntries(Object.entries(monitoring).map(([key, value]) => [key, Number(value)])),
@@ -156,7 +161,7 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     setSaving(true);
     setError("");
     try {
-      await onSave(taskSettingsPatch({ maxActiveJobs: value, loginTimeoutMinutes, smsTimeoutMinutes, displayTimeZone: validTimeZone, poolPriceMultiplier, autoActions, accountProxyMode, codexAuthMode, overloadAutoCooldown, webSessionMonitor, proxyRotation, monitoring: monitoringValues }, initialSettings.current));
+      await onSave(taskSettingsPatch({ maxActiveJobs: value, loginTimeoutMinutes, smsTimeoutMinutes, displayTimeZone: validTimeZone, poolPriceMultiplier, autoActions, accountProxyMode, codexAuthMode, overloadAutoCooldown, webSessionMonitor, proxyRotation, proxyReuseCooldown, monitoring: monitoringValues }, initialSettings.current));
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -306,8 +311,18 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
           </div>
           <label className="settings-field" htmlFor="proxy-rotation-interval"><span>IP 轮换间隔（分钟）</span><input id="proxy-rotation-interval" type="number" min="1" max="43200" step="1" value={rotation.intervalMinutes} disabled={saving || !rotation.enabled} onChange={e => setRotation(v => ({ ...v, intervalMinutes: e.target.value }))} /></label>
           <p className="task-auto-empty">默认关闭。需使用 Sub2API 均衡分配或按 PlanType 授权模式。未勾选重登时，仅更新本地绑定与号池后续请求出口，保留当前登录凭据。</p>
-          <p className="task-auto-empty">先筛选已检测确认的同城出口，再优先选择未绑定 IP，按历史绑定账号数由少到多、上次使用时间由早到晚选择。城市未知或没有同城可用 IP 时保留原绑定。同一出口的多个协议节点合并计算，排除当前出口与停止分配的 IP。</p>
+          <p className="task-auto-empty">先筛选已检测确认的同城出口，再优先选择未绑定 IP，按历史绑定账号数由少到多、上次使用时间由早到晚选择。城市未知或没有同城可用 IP 时保留原绑定。排除当前 IP、停止分配及冷却中的 IP。</p>
           <p className="task-auto-empty">开启或修改规则后等待一个完整间隔。仅使用当前有效的降智检测结果；尚未检测或结果过期时跳过。忙碌、冷却、暂停巡检的账号延后处理，关闭页面后仍由服务端执行。</p>
+        </section>
+        <section className="task-auto-settings" aria-labelledby="proxy-reuse-title">
+          <div className="section-title-row"><RotateCcw size={15} className="task-section-icon" aria-hidden="true" /><h3 id="proxy-reuse-title">IP 使用冷却</h3></div>
+          <label className="task-auto-action-option"><input type="checkbox" checked={reuse.enabled} disabled={saving} onChange={e => setReuse(v => ({ ...v, enabled: e.target.checked }))} /><span>启用 IP 使用冷却</span></label>
+          <div className="task-two-fields">
+            <label className="settings-field" htmlFor="proxy-reuse-days"><span>距上次请求至少（天）</span><input id="proxy-reuse-days" type="number" min="0" max="3650" step="1" required value={reuse.days} disabled={saving || !reuse.enabled} onChange={e => setReuse(v => ({ ...v, days: e.target.value }))} /></label>
+            <label className="settings-field" htmlFor="proxy-reuse-extra-days"><span>最近使用曾降智，额外冷却（天）</span><input id="proxy-reuse-extra-days" type="number" min="0" max="3650" step="1" required value={reuse.degradedExtraDays} disabled={saving || !reuse.enabled} onChange={e => setReuse(v => ({ ...v, degradedExtraDays: e.target.value }))} /></label>
+          </div>
+          <p className="task-auto-empty">默认关闭。从该 IP 最后一次实际请求起算，每天按 24 小时；新请求重新计时。最近一段连续绑定使用期间出现过降智时，叠加额外天数，填 0 表示不追加。没有请求记录的 IP 可分配。</p>
+          <p className="task-auto-empty">同时用于新分配、手动换绑和自动轮换，已有绑定继续使用。到期自动恢复候选资格；若仍有手动暂停、IPRoyal 冷却或过期状态，则继续排除。同城 IP 全在冷却时保留原绑定。</p>
         </section>
         <section className="task-auto-settings" aria-labelledby="web-session-monitor-title">
           <div className="section-title-row">

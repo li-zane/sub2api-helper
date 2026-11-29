@@ -3,6 +3,7 @@ import { AlertCircle, Globe2, LoaderCircle, RefreshCw, Save, Trash2, X } from 'l
 import { AccessibleDialog } from './accessible-dialog.jsx';
 import { CustomSelect } from './custom-select.jsx';
 import { normalizeProxyInput } from './proxy-input.mjs';
+import { ProxyDeleteDialog } from './proxy-delete-dialog.jsx';
 import './proxy-create-dialog.css';
 import './proxy-edit-dialog.css';
 
@@ -10,7 +11,6 @@ const protocols = ['http', 'https', 'socks5', 'socks5h'].map(value => ({ value, 
 
 export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted }) {
   const titleId = useId();
-  const deleteTitleId = useId();
   const [selectedId, setSelectedId] = useState(proxies[0].id);
   const [draft, setDraft] = useState(null);
   const [loaded, setLoaded] = useState(null);
@@ -19,7 +19,6 @@ export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted 
   const [pending, setPending] = useState(null);
   const [error, setError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleteError, setDeleteError] = useState('');
   const [reload, setReload] = useState(0);
   const busyRef = useRef(false);
   const aliveRef = useRef(true);
@@ -42,7 +41,6 @@ export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted 
   const close = () => { if (!busyRef.current) onClose(); };
   const ready = !loading && loaded?.proxy.id === selectedId && Boolean(loaded.revision);
   const saving = pending === 'save';
-  const deleting = pending === 'delete';
   const hasPassword = Boolean(loaded?.proxy.hasPassword);
   async function save(event) {
     event.preventDefault();
@@ -61,21 +59,6 @@ export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted 
       onClose();
     } catch (e) { if (aliveRef.current) setError(e.message || '保存代理失败'); }
     finally { busyRef.current = false; if (aliveRef.current) setPending(null); }
-  }
-  async function remove() {
-    if (busyRef.current || !ready || !confirmDelete) return;
-    busyRef.current = true; setPending('delete'); setDeleteError('');
-    try {
-      await request(`/api/sub2api/proxies/${selectedId}`, { method: 'DELETE', body: JSON.stringify({ revision: loaded.revision }) });
-      if (!aliveRef.current) return;
-      onDeleted(selectedId);
-      onClose();
-    } catch (e) {
-      if (aliveRef.current) setDeleteError(e.message || '删除代理失败');
-    } finally {
-      busyRef.current = false;
-      if (aliveRef.current) setPending(null);
-    }
   }
   const disabled = loading || Boolean(pending);
   return (
@@ -133,7 +116,6 @@ export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted 
         <div className="dialog-footer proxy-dialog-footer">
           <div className="proxy-edit-secondary-actions">
             <button type="button" className="danger-button" disabled={disabled || !ready} onClick={() => {
-              setDeleteError('');
               setConfirmDelete(true);
             }}><Trash2 size={14} />删除代理</button>
             <button type="button" className="secondary-button" disabled={disabled} onClick={() => setReload(value => value + 1)}>
@@ -149,25 +131,8 @@ export function ProxyEditDialog({ proxies, request, onClose, onSaved, onDeleted 
         </div>
       </form>
     </AccessibleDialog>
-    {confirmDelete && ready && (
-      <AccessibleDialog className="proxy-create-dialog proxy-delete-dialog" labelledBy={deleteTitleId}
-        closeDisabled={deleting} onClose={() => { if (!busyRef.current) setConfirmDelete(false); }}>
-        <div className="dialog-header"><h2 id={deleteTitleId}>删除代理</h2></div>
-        <div className="proxy-create-body">
-          <p>从号池删除 <strong>{loaded.proxy.name}</strong>（{loaded.proxy.protocol.toUpperCase()} · {loaded.proxy.host}:{loaded.proxy.port}）？</p>
-          <p>删除后需要重新添加才能使用。</p>
-          <p>如果该代理仍有绑定账号，请先从账号列表的「绑定 IP」更换或解除绑定，等重新登录和同步完成后再删除。</p>
-          {deleteError && <div className="proxy-error-banner" role="alert"><AlertCircle size={15} /><span>{deleteError}</span></div>}
-        </div>
-        <div className="dialog-footer proxy-dialog-footer">
-          <button type="button" className="cancel-button" data-dialog-initial-focus disabled={deleting} onClick={() => setConfirmDelete(false)}>取消</button>
-          <button type="button" className="danger-button" disabled={deleting} onClick={remove}>
-            {deleting ? <LoaderCircle size={14} className="spin" /> : <Trash2 size={14} />}
-            {deleting ? '删除中…' : '确认删除'}
-          </button>
-        </div>
-      </AccessibleDialog>
-    )}
+    {confirmDelete && ready && <ProxyDeleteDialog proxy={loaded.proxy} request={request}
+      onClose={() => setConfirmDelete(false)} onDeleted={id => { onDeleted(id); onClose(); }} />}
     </>
   );
 }
