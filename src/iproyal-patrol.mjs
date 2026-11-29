@@ -136,12 +136,13 @@ async function save(file, data) {
 }
 const empty = key => ({ key, checked: {}, orders: {}, slots: {}, inventoryAt: 0, nodeIps: {}, ipUsage: {} });
 
-export function createIproyalPatrol({ root, source, target, canRun, list, rename, syncCost = async () => {},
+export function createIproyalPatrol({ root, source, target, canRun, list, rename, syncCost = async () => {}, syncExpiry = async () => {},
   now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   const cacheFile = path.join(root, 'iproyal-cache.json');
   const settingsFile = path.join(root, 'iproyal-settings.json');
   let settings = { ...IPROYAL_DEFAULTS }, closed = false, started = false, generation = 0, work, timer, nextRunAt = null, settingsQueue = Promise.resolve();
   let cache = empty(''), message = '', lastRun = 0;
+  let rerun = false;
   const valid = (key, revision) => settings.enabled && !closed && canRun() && target()?.key === key && revision === generation;
   const status = () => ({ ...settings, running: Boolean(work), message, lastRun, nextRunAt });
   function schedule() {
@@ -236,6 +237,11 @@ export function createIproyalPatrol({ root, source, target, canRun, list, rename
       const link = state.checked[addressOf(node)];
       if (inventoryFailed || !link?.order) continue;
       const usage = state.orders[link.order];
+      if (api.orderDetails && usage.expiresAt && !usage.expiryStale && Number.isFinite(Date.parse(usage.expiresAt))) {
+        try { await syncExpiry(context, node, usage.expiresAt); }
+        catch { recordFailure(fault(502, '部分 IP 有效期同步待重试')); }
+      }
+      if (!valid(key, revision)) return;
       if (config.syncCost && usage.cost && !usage.costStale && !costIps.has(addressOf(node))) {
         try {
           await syncCost(context, node, Math.round(usage.cost.usdPerIp * config.usdToCny * 100) / 100);
@@ -251,9 +257,15 @@ export function createIproyalPatrol({ root, source, target, canRun, list, rename
     lastRun = now();
     message = failures ? `${failures} 项待重试 · ${firstError}` : `已查验 ${ips.length} 个 IP，${orders.size} 笔匹配订单`;
   }
-  function run() {
+  function run({ afterCurrent = false } = {}) {
     if (!settings.enabled || closed || !canRun()) { schedule(); return Promise.resolve(); }
-    if (!work) work = inspect().catch(e => { lastRun = now(); message = safeMessage(e); }).finally(() => { work = null; schedule(); });
+    if (work && afterCurrent) rerun = true;
+    if (!work) work = (async () => {
+      do {
+        rerun = false;
+        await inspect().catch(e => { lastRun = now(); message = safeMessage(e); });
+      } while (rerun && settings.enabled && !closed && canRun());
+    })().finally(() => { work = null; schedule(); });
     return work;
   }
   return {

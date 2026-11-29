@@ -319,7 +319,7 @@ async (page) => {
     await page.route(pattern, async route => {
       const response = await route.fetch(), data = await response.json();
       data.jobs = data.jobs.map(job => job.email === "review-1@example.test" ? {
-        ...job, status: mode === "phone" ? "phone" : "canceled", canDownload: true,
+        ...job, status: mode === "phone" ? "phone" : "canceled", canDownload: true, canCancel: mode === "phone",
         canLoginWeb: mode !== "phone", canForceRelogin: mode !== "phone", canRegenerate: false,
         canRetry: mode !== "phone", canResume: mode === "continue", canSetupTotp: false,
         canAddPassword: false, canLogoutAllSessions: mode !== "phone", webSessionAvailable: true,
@@ -419,7 +419,10 @@ async (page) => {
       await trigger.click();
       const modal = page.getByRole("dialog", { name: "代理 IP 配置与检测", exact: true });
       await modal.getByText("未分配代理 · 3 个 OAuth 账号", { exact: true }).waitFor();
-      check(await modal.getByText("测试出口 · 198.51.100.10 · 7 个 OAuth 账号", { exact: true }).count() === 1, "per-IP count does not identify its OAuth-only scope");
+      const proxyCard = modal.getByRole("article", { name: "代理 IP 198.51.100.10", exact: true });
+      check(await proxyCard.count() === 1, "single-IP card missing or duplicated");
+      check(await proxyCard.getByText("测试出口", { exact: true }).count() === 1, "single-IP name missing");
+      check((await proxyCard.locator(".proxy-account-pill").innerText()).includes("7 个账号"), "per-IP OAuth account count missing");
       const scope = await modal.locator(".proxy-distribution-scope").innerText();
       check(scope.includes("仅统计 OAuth 账号") && scope.includes("不含 API Key") && scope.includes("未完成授权") && scope.includes("不代表实时直连流量"), "proxy distribution scope remains ambiguous");
       check(await modal.getByRole("tooltip").count() === 0, "proxy help opens automatically in PlanType mode");

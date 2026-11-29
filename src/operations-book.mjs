@@ -179,6 +179,7 @@ export class OperationsBook {
       if (id !== legacyId) {
         this.db.prepare("DELETE FROM quality_observations WHERE account=? AND id=?").run(key, legacyId);
       }
+      this.proxyActivity.timeline.recordQuality(key, round);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

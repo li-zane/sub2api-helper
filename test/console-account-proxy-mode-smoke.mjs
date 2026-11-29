@@ -48,6 +48,7 @@ const failLogin = path.join(temp, "fail-login");
 const pauseLogin = path.join(temp, "pause-login");
 let rejectCredentialUpdates = false;
 let rejectProxyUpdateAccountId = null;
+let catalogOffline = false;
 let consoleChild;
 let consoleLogs = "";
 let headers;
@@ -62,6 +63,8 @@ const sub2 = http.createServer(async (req, res) => {
   const body = await readBody(req);
   const url = new URL(req.url || "/", sub2Url);
   res.setHeader("content-type", "application/json");
+  if (catalogOffline && req.method === 'GET' && /^\/api\/v1\/admin\/(proxies|accounts)/.test(url.pathname))
+    return send(res, 503, { message: 'fixture catalog offline' });
   const control = /^\/api\/v1\/admin\/accounts\/(\d+)\/(clear-error|schedulable)$/.exec(url.pathname);
   if (control) {
     const account = accounts.find(account => account.id === Number(control[1]));
@@ -375,6 +378,32 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   assert.equal(removed.status, 200, await removed.text());
   assert(!proxies.some(proxy => proxy.id === replacement.id));
   assert((await readIpHistory()).some(item => item.ipAddress === replacement.ip_address), "deleted proxy remains in account history");
+  const detailRoute = `${historyRoute}?ip=${encodeURIComponent(replacement.ip_address)}`;
+  assert.equal((await fetch(detailRoute)).status, 403, 'IP details require authentication');
+  const detailWrites = accountUpdates.length;
+  const detailLogins = (await readTrace()).length;
+  const detailOauth = oauthRequests.length;
+  catalogOffline = true;
+  try {
+    const detailResponse = await fetch(detailRoute, { headers });
+    assert.equal(detailResponse.status, 200, 'saved details work with a deleted proxy and offline catalog');
+    const detail = await detailResponse.json();
+    assert.equal(detail.ipAddress, replacement.ip_address);
+    assert.equal(detail.proxy.host, replacement.host);
+    assert.equal(detail.proxy.protocol, replacement.protocol);
+    assert.equal(detail.proxy.name, replacement.name);
+    assert(detail.accounts.some(account => account.email === target.email), 'saved bindings are available in details');
+    assert(Array.isArray(detail.periods));
+    assert(!JSON.stringify(detail).includes('secret-'), 'details omit credentials');
+    for (const query of ['&from=bad', '&offset=-1', '&from=2020-01-01&to=2026-01-01']) {
+      assert.equal((await fetch(detailRoute + query, { headers })).status, 400, 'invalid history range rejected');
+    }
+    assert.equal((await fetch(`${historyRoute}?ip=203.0.113.250`, { headers })).status, 404, 'unknown history rejected');
+  } finally { catalogOffline = false; }
+  assert.equal(accountUpdates.length, detailWrites, 'reading historical details sends no pool mutations');
+  assert.equal((await readTrace()).length, detailLogins);
+  assert.equal(oauthRequests.length, detailOauth);
+  console.log('ACCOUNT_IP_DETAIL_PASS auth; deleted proxy; offline catalog; saved metadata and periods; validation; read-only');
   console.log("ROW_IP_SWITCH_PASS exact-node direct-relogin pool-sync delete-blocked-until-relogin");
 
   const bindOnlyNode = { id: 5, name: "Binding only", protocol: "http", host: "bind-only.invalid", port: 8080, ip_address: "198.51.100.50", status: "active" };
@@ -384,6 +413,7 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   const beforeBindingOnly = structuredClone(accounts.filter(a => [accountId, duplicate.id].includes(a.id)));
   const traceBeforeBindingOnly = (await readTrace()).length, logoutBeforeBindingOnly = oauthRequests.length;
   const attemptBeforeBindingOnly = (await page()).jobs.find(j => j.id === target.id).attempt;
+  assert.equal((await post(bindingRoute, { proxyId: bindOnlyNode.id, relogin: 'false' })).status, 400);
   rejectProxyUpdateAccountId = duplicate.id;
   response = await post(bindingRoute, { proxyId: bindOnlyNode.id, relogin: false });
   assert.equal(response.status, 502, JSON.stringify(response.body));
@@ -400,6 +430,15 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
     const actual = accounts.find(a => a.id === previous.id);
     assert.deepEqual(actual, { ...previous, proxy_id: bindOnlyNode.id }, "all matching rows change only proxy_id");
   }
+  response = await post(bindingRoute, { proxyId: 0, relogin: false });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  assert.equal(response.body.job.assignedProxyId, null);
+  for (const previous of beforeBindingOnly) assert.deepEqual(accounts.find(a => a.id === previous.id), { ...previous, proxy_id: 0 });
+  assert.equal(response.body.job.attempt, attemptBeforeBindingOnly, 'direct binding retains current login');
+  assert.equal((await readTrace()).length, traceBeforeBindingOnly);
+  assert.equal(oauthRequests.length, logoutBeforeBindingOnly);
+  response = await post(bindingRoute, { proxyId: bindOnlyNode.id, relogin: false });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
   accounts.splice(accounts.findIndex(a => a.id === duplicate.id), 1);
   response = await post(`/api/jobs/${target.id}/regenerate`, {});
   assert.equal(response.status, 200, JSON.stringify(response.body));
@@ -491,6 +530,7 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   const otherJob = (await page()).jobs.find(job => job.email.startsWith("concurrent-"));
   const otherHistory = await (await fetch(`${base}/api/jobs/${otherJob.id}/proxy-history`, { headers })).json();
   assert(!otherHistory.history.some(item => [replacement.ip_address, bindOnlyNode.ip_address, "198.51.100.70", "198.51.100.80"].includes(item.ipAddress)), "account histories remain isolated");
+  assert.equal((await fetch(`${base}/api/jobs/${otherJob.id}/proxy-history?ip=${replacement.ip_address}`, { headers })).status, 404, 'detail belongs to the selected account history');
   console.log('ACCOUNT_IP_HISTORY_PASS authenticated; shared-exit dedupe; manual and automatic switching; deleted proxy; restart; account isolation');
 
   // Remote OAuth must also pin a matching global proxy, even when direct fallback is enabled.

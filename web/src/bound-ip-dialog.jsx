@@ -1,10 +1,13 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { LoaderCircle, RefreshCw, X } from "lucide-react";
+import { ChevronRight, Link2, LoaderCircle, RefreshCw, X } from "lucide-react";
 import { AccessibleDialog } from "./accessible-dialog.jsx";
 import { displayDateTime } from "./display-time.mjs";
 import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { proxyMatches } from './proxy-search.mjs';
+import { deferredDialog } from './deferred-dialog.jsx';
 import "./bound-ip-dialog.css";
+
+const ProxyHistoryDialog = deferredDialog('IP 详情', () => import('./proxy-history-dialog.jsx').then(m => m.ProxyHistoryDialog));
 
 export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClose, onStarted }) {
   const titleId = useId();
@@ -14,7 +17,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   const [writeError, setWriteError] = useState("");
   const [reload, setReload] = useState(0);
   const [target, setTarget] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(null);
   const [query, setQuery] = useState('');
   const pending = useRef(false);
 
@@ -36,28 +39,29 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   const isBound = currentIds.size > 0 || job.boundProxyStatus === "bound";
   const unavailable = blockedReason || (job.sub2apiRateLimited || job.sub2apiQuotaRestricted
     ? "账号当前受限，请在状态恢复后再更换绑定"
-    : job.canForceRelogin !== true || job.canLogoutAllSessions !== true
-      ? "请先确认账号有可用的登录会话"
+    : job.canForceRelogin !== true
+      ? "请先完成当前账号任务，再更换绑定"
       : "");
+  const reloginUnavailable = unavailable || (job.canLogoutAllSessions !== true ? "重新登录需要可用的登录会话；仍可仅切换绑定 IP" : "");
   const isCurrent = id => id === 0 ? !isBound : currentIds.size === 1 && currentIds.has(id);
   const close = () => { if (!pending.current) onClose(); };
 
-  async function submit(event) {
+  async function submit(event, relogin = false) {
     event.preventDefault();
-    if (pending.current || !options || unavailable || target === null || isCurrent(target)) return;
+    if (pending.current || !options || unavailable || (relogin && reloginUnavailable) || target === null || isCurrent(target)) return;
     pending.current = true;
-    setBusy(true);
+    setBusy(relogin ? 'relogin' : 'binding');
     setWriteError("");
     try {
       const result = await request(`/api/jobs/${encodeURIComponent(job.id)}/proxy-binding`, {
-        method: "POST", body: JSON.stringify({ proxyId: target }),
+        method: "POST", body: JSON.stringify({ proxyId: target, relogin }),
       });
-      onStarted(result.job);
+      onStarted(result.job, { relogin });
     } catch (error) {
       setWriteError(error.message || "切换绑定失败");
     } finally {
       pending.current = false;
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -68,7 +72,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
     </div>
     <div className="bound-ip-dialog-body">
       <p className="bound-ip-account">{job.email}</p>
-      <BoundIpHistory key={job.id} job={job} request={request} optionsLoaded={Boolean(options)} />
+      <BoundIpHistory key={job.id} job={job} request={request} optionsLoaded={Boolean(options)} disabled={Boolean(busy)} />
       {unavailable && <p className="bound-ip-notice" role="status">{unavailable}</p>}
       {readError ? <div role="alert" className="bound-ip-notice">
         <span>{readError}</span>
@@ -104,25 +108,35 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
         </fieldset>
       </form>}
       {writeError && <p className="bound-ip-notice" role="alert">{writeError}</p>}
-      {options && !unavailable && <p className="bound-ip-notice">确认后会登出该账号的会话，使用所选连接重新登录。</p>}
+      {options && !unavailable && <div className="bound-ip-action-note">
+        <p className="bound-ip-notice">仅切换绑定 IP：同步 Sub2API 出口与该账号后续操作所用代理，保留现有登录和授权。</p>
+        <p className="bound-ip-notice">切换并重新登录：登出会话后，使用所选 IP 重新登录、授权。</p>
+        {reloginUnavailable && <p className="bound-ip-notice" role="status">{reloginUnavailable}</p>}
+      </div>}
     </div>
-    <div className="dialog-footer">
+    <div className="dialog-footer bound-ip-actions">
       <button type="button" className="cancel-button" onClick={close} disabled={busy}>取消</button>
-      <button type="submit" form={formId} className="primary-button" disabled={!options || Boolean(unavailable) || busy || target === null || isCurrent(target)}>
-        {busy ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
-        {busy ? "正在提交…" : target === 0 ? "解除绑定并重新登录" : "切换并重新登录"}
+      <button type="button" className="secondary-button" title={reloginUnavailable || undefined}
+        onClick={event => submit(event, true)} disabled={!options || Boolean(reloginUnavailable) || Boolean(busy) || target === null || isCurrent(target)}>
+        {busy === 'relogin' ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
+        {busy === 'relogin' ? "正在提交…" : target === 0 ? "解除绑定并重新登录" : "切换并重新登录"}
+      </button>
+      <button type="submit" form={formId} className="primary-button" disabled={!options || Boolean(unavailable) || Boolean(busy) || target === null || isCurrent(target)}>
+        {busy === 'binding' ? <LoaderCircle className="spin" size={15} /> : <Link2 size={15} />}
+        {busy === 'binding' ? "正在同步绑定…" : "仅切换绑定 IP"}
       </button>
     </div>
   </AccessibleDialog>;
 }
 
-function BoundIpHistory({ job, request, optionsLoaded }) {
+function BoundIpHistory({ job, request, optionsLoaded, disabled }) {
   useDisplayTimeZone();
   const titleId = useId();
   const [history, setHistory] = useState(null);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
   const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState(null);
   useEffect(() => {
     const controller = new AbortController();
     setError("");
@@ -153,17 +167,24 @@ function BoundIpHistory({ job, request, optionsLoaded }) {
     {!history && !error && <p className="bound-ip-notice" role="status">正在读取历史 IP…</p>}
     {history?.length === 0 && <p className="bound-ip-notice">暂无历史 IP 记录</p>}
     {history?.length > 0 && <ul className="bound-ip-history-list" aria-label="历史 IP 列表">
-      {visible.map(item => <li key={item.ipAddress}>
-        <div className="bound-ip-history-heading">
+      {visible.map(item => <li key={item.ipAddress} className={currentIps.has(item.ipAddress) ? 'is-current' : undefined}>
+        <button type="button" className="bound-ip-history-card" aria-label={`查看历史 IP ${item.ipAddress} 的详情`} aria-haspopup="dialog"
+          disabled={disabled} onClick={() => setSelected(item)}>
+        <span className="bound-ip-history-heading">
           <strong>{item.ipAddress}</strong>
           {currentIps.has(item.ipAddress) && <small>当前绑定</small>}
-        </div>
+        </span>
         <span className="bound-ip-history-names">{item.nodes?.map(node => `${node.name} · #${node.id}`).join(' / ')}</span>
         <span className="bound-ip-location">{[...new Set([item.quality?.exits?.[0]?.country, item.quality?.exits?.[0]?.region, item.quality?.exits?.[0]?.city].filter(Boolean))].join(' · ') || '暂无城市记录'}</span>
         {item.quality && <span>风险分 {item.quality.exits?.[0]?.riskScore ?? '未知'} · 检测 {displayDateTime(item.quality.checkedAt)}</span>}
         <span>{item.lastRequestAt ? `上次使用：${displayDateTime(item.lastRequestAt)}` : "暂无请求时间记录"}</span>
+        <span className="bound-ip-history-detail-link">查看详情<ChevronRight size={13} aria-hidden="true" /></span>
+        </button>
       </li>)}
     </ul>}
     {history?.length > 0 && !visible.length && <p className="bound-ip-notice">没有匹配的历史记录</p>}
+    {selected && <ProxyHistoryDialog node={{ ...selected.nodes?.at(-1), ...selected }} request={request} showDetails
+      historyUrl={`/api/jobs/${encodeURIComponent(job.id)}/proxy-history?ip=${encodeURIComponent(selected.ipAddress)}`}
+      onClose={() => setSelected(null)} />}
   </section>;
 }

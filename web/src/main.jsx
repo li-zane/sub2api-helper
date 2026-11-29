@@ -77,7 +77,7 @@ import {
 } from "lucide-react";
 import "./styles.css";
 import { logoutAccountSessions, proxySwitchSelectionState } from "./account-session-actions.mjs";
-import { ProxyQualityPanel, ProxyQualityCheck } from "./proxy-quality.jsx";
+import { ProxyQualityPanel } from "./proxy-quality.jsx";
 import { proxyMatches } from './proxy-search.mjs';
 import { allocatableIpCount } from './proxy-availability.mjs';
 import './proxy-inventory.css';
@@ -105,8 +105,8 @@ const FinanceDialog=deferredDialog("每日收支",()=>import("./ops-dialogs.jsx"
 const ChatDialog=deferredDialog("账号对话测试",()=>import("./ops-dialogs.jsx").then(m=>m.ChatDialog));
 const SubscriptionHistoryDialog = deferredDialog("历史订阅", () => import("./subscription-history.jsx").then(m => m.SubscriptionHistoryDialog));
 const ProxyCreateDialog = deferredDialog("新增代理", () => import("./proxy-create-dialog.jsx").then(m => m.ProxyCreateDialog));
-import { ProxyAllocationControl, ProxyCostControl } from "./proxy-card-controls.jsx";
-import { IproyalPatrol, IproyalBalance } from "./iproyal-patrol.jsx";
+import { ProxyInventoryCard } from "./proxy-inventory-card.jsx";
+import { IproyalPatrol } from "./iproyal-patrol.jsx";
 const ProxyEditDialog = deferredDialog("编辑代理", () => import("./proxy-edit-dialog.jsx").then(m => m.ProxyEditDialog));
 const BoundIpDialog = deferredDialog("切换绑定 IP", () => import("./bound-ip-dialog.jsx").then(m => m.BoundIpDialog));
 const AccountLogDialog = deferredDialog("账号日志", () => import("./account-log-dialog.jsx").then(m => m.AccountLogDialog));
@@ -1964,7 +1964,7 @@ function App() {
                 {["sub2api", "plan"].includes(accountProxyMode) && (
                   <div>
                     {accountProxyDistribution.length
-                      ? `已读取 ${accountProxyDistribution.length} 个代理节点 / ${proxyDistributionByIp(accountProxyDistribution).length} 个出口 IP（未分配代理 ${accountProxyDirectCount} 个 OAuth 账号）`
+                      ? `已读取 ${accountProxyDistribution.length} 个代理 IP（未分配代理 ${accountProxyDirectCount} 个 OAuth 账号）`
                       : "请点击“配置”读取 Sub2API 代理以启用账号级分配"}
                   </div>
                 )}
@@ -2315,11 +2315,11 @@ function App() {
           jobs.find(job => job.id === boundIpJob.id) || boundIpJob, { workflowBusy: Boolean(batchAction) },
         )}
         onClose={() => setBoundIpJob(null)}
-        onStarted={next => {
+        onStarted={(next, { relogin }) => {
           const merge = current => current.map(job => job.id === next.id ? shareSnapshot(job, next) : job);
           setJobs(merge);
           setJobSelectionIndex(merge);
-          notify("已开始重新登录，完成后会同步绑定 IP");
+          notify(relogin ? "已开始重新登录，完成后会同步绑定 IP" : "绑定 IP 已同步，现有登录和授权保持不变");
           setBoundIpJob(null);
         }}
       />}
@@ -2450,7 +2450,7 @@ function App() {
                       <span className={`proxy-status-dot ${accountProxyDistribution.length ? "ready" : "incomplete"}`} />
                       <span className="provider-ready-text">
                         {accountProxyDistribution.length
-                          ? `已读取 ${accountProxyDistribution.length} 个代理节点 / ${proxyDistributionByIp(accountProxyDistribution).length} 个出口 IP`
+                          ? `已读取 ${accountProxyDistribution.length} 个代理 IP`
                           : "读取 Sub2API 代理以启用账号级分配"}
                       </span>
                       <HelpTip title="节点分配规则" label="查看节点分配规则">
@@ -6591,88 +6591,15 @@ function ProxyManagementCards({ proxies, ...props }) {
     const timer = setInterval(() => setNow(Date.now()), 60000);
     return () => clearInterval(timer);
   }, []);
-  const groups = proxyDistributionByIp(proxies), visible = groups.filter(group => proxyMatches(group, query));
+  const visible = proxies.filter(node => proxyMatches({ ipAddress: node.ipAddress, names: [node.name], nodes: [node] }, query));
   return <>
     <div className="proxy-inventory-toolbar">
-      <input type="search" aria-label="搜索代理列表" placeholder="搜索 IP、名称、城市或节点 ID" value={query} onChange={event => setQuery(event.target.value)} />
-      <span>{visible.length} / {groups.length} 个出口</span>
+      <input type="search" aria-label="搜索代理列表" placeholder="搜索 IP、名称、城市或 ID" value={query} onChange={event => setQuery(event.target.value)} />
+      <span>{visible.length} / {proxies.length} 个 IP</span>
     </div>
-    {visible.map(group => <ProxyManagementCard key={group.ipAddress} group={group} now={now} {...props} />)}
+    {visible.map(node => <ProxyInventoryCard key={node.id} node={node} now={now} {...props} />)}
     {!visible.length && <p className="proxy-inventory-empty">没有匹配的代理</p>}
   </>;
-}
-
-function ProxyManagementCard({ group, now, changes, editDisabled, onEdit, onToggle, request, onPolicySaved, onChecked }) {
-  const { ipAddress, nodes, names, accountCount, activeNodeCount, inactiveNodeCount } = group;
-  const [selectedNodeId, setSelectedNodeId] = useState(null);
-  const diagnosticNode = nodes.find(node => node.id === selectedNodeId) || nodes[0];
-  const allActive = activeNodeCount === nodes.length;
-  const allInactive = inactiveNodeCount === nodes.length;
-  const groupStatus = allActive ? "全部启用" : allInactive ? "全部停用" : `${activeNodeCount}/${nodes.length} 启用`;
-  return <div className="proxy-management-card">
-    <div className="proxy-management-card-header">
-      <button type="button" className="segment-ip-code proxy-edit-trigger" disabled={editDisabled || nodes.some(node => changes[node.id]?.pending)}
-        title="编辑代理配置" aria-label={`编辑代理 ${ipAddress}`} onClick={() => onEdit(nodes)}>
-        <span>{ipAddress}</span><Pencil size={12} aria-hidden="true" />
-      </button>
-      <div className="proxy-management-meta">
-        {nodes.some(n=>n.allocationPaused || n.iproyal?.autoAllocationPaused)&&<small>已停分配 {nodes.filter(n=>n.allocationPaused || n.iproyal?.autoAllocationPaused).length}/{nodes.length}</small>}
-        <span className={`proxy-management-group-status ${allActive ? "all-active" : allInactive ? "all-inactive" : "mixed"}`}>{groupStatus}</span>
-        <span className={`segment-count-pill ${accountCount > 0 ? "has-count" : "zero-count"}`}>{accountCount} 个 OAuth 账号</span>
-      </div>
-    </div>
-    {nodes.length > 1 && <div className="proxy-diagnostic-node"><span>检测节点</span>
-      <CustomSelect aria-label={`检测节点 · ${ipAddress}`} value={String(diagnosticNode.id)} onChange={event => setSelectedNodeId(Number(event.target.value))}
-        options={nodes.map(node => ({ value: String(node.id), label: `${node.name} · ${node.protocol.toUpperCase()} · #${node.id}` }))} />
-    </div>}
-    <ProxyQualityCheck key={`${diagnosticNode.id}:${diagnosticNode.host}:${diagnosticNode.port}`} compact request={request}
-      name={`${ipAddress} · ${diagnosticNode.name}`} target={{ target: 'sub2api', proxyId: diagnosticNode.id }}
-      disabled={editDisabled} pending={diagnosticNode.qualityPending} savedResult={diagnosticNode.quality} onChecked={onChecked} />
-    <div className="proxy-management-history">
-      <span title="从开始记录起按账号去重，相同出口的多个节点合并统计">历史绑定 {nodes[0].historicalAccountCount ?? '—'} 个账号</span>
-      <span>最近使用 {nodes[0].lastRequestAt
-        ? <time dateTime={nodes[0].lastRequestAt}>{formatDateTime(nodes[0].lastRequestAt)}</time>
-        : '暂无请求记录'}</span>
-      <IproyalBalance record={nodes[0].iproyal} now={now} />
-    </div>
-    <ul className="proxy-management-nodes">
-      {nodes.map(node => {
-        const enabled = node.status === "active";
-        const known = enabled || node.status === "inactive" || node.status === "disabled";
-        const { pending, error } = changes[node.id] || {};
-        const protocol = String(node.protocol || "").toUpperCase();
-        const endpoint = node.host && node.port ? `${node.host}:${node.port}` : "";
-        const description = [node.name, protocol, endpoint, `#${node.id}`].filter(Boolean).join(" · ");
-        const showEndpoint = nodes.some(other => other.id !== node.id && other.name === node.name && other.protocol === node.protocol);
-        const statusText = pending ? "保存中" : !known ? "状态未知" : enabled ? "已启用" : "已停用";
-        return <li className="proxy-management-node" key={node.id}>
-          <div className="proxy-management-node-row">
-            <div className="proxy-management-node-info" title={description}>
-              <span className="proxy-management-node-name">{node.name}</span>
-              {protocol && <span className="proxy-management-protocol">{protocol}</span>}
-              {showEndpoint && <span className="proxy-management-endpoint">{[endpoint, `#${node.id}`].filter(Boolean).join(" · ")}</span>}
-            </div>
-            <div className="proxy-management-node-controls">
-              <ProxyAllocationControl node={node} request={request} onSaved={onPolicySaved} disabled={editDisabled} />
-            <button type="button" role="switch" className="proxy-management-switch"
-              aria-label={`代理启用状态 · ${description} · ${ipAddress}`} aria-checked={enabled}
-              aria-busy={Boolean(pending)} aria-disabled={Boolean(pending) || !known}
-              onClick={() => { if (!pending && known) onToggle(node, enabled ? "inactive" : "active"); }}>
-              <span className="proxy-management-switch-text" aria-hidden="true">{statusText}</span>
-              <span className="proxy-management-switch-track" aria-hidden="true">
-                <span className="proxy-management-switch-thumb">{pending && <LoaderCircle size={10} className="spin" />}</span>
-              </span>
-            </button>
-            </div>
-          </div>
-          <span className="sr-only" role="status">{node.name} · {statusText}</span>
-          {error && <p className="proxy-management-node-error" role="alert"><CircleAlert size={14} />{error}</p>}
-        </li>;
-      })}
-    </ul>
-    <ProxyCostControl node={nodes[0]} request={request} onSaved={onPolicySaved} disabled={editDisabled} />
-    <span className="sr-only">{names.join("、")} · {ipAddress} · {accountCount} 个 OAuth 账号</span>
-  </div>;
 }
 
 function BoundProxyCell({ job, onOpen }) {

@@ -1,5 +1,5 @@
 async page => {
-  const results = [], errors = [], submissions = [];
+  const results = [], errors = [], submissions = [], modes = [];
   const evidence = "__UI_TEST_EVIDENCE_DIR__";
   const check = (value, message) => { if (!value) throw new Error(message); };
   const test = async (name, run) => {
@@ -13,14 +13,15 @@ async page => {
     { id: 3, name: "Target node", protocol: "https", ipAddress: "203.0.113.8", accountCount: 1 },
   ];
   let bound = 1, rejected = false, failList = false, failHistory = false, emptyHistory = false;
+  let hasSession = true, restricted = false, failDetails = false, releaseBinding = null, holdBinding = false;
   const history = [
-    { ipAddress: "203.0.113.7", lastRequestAt: "2026-11-26T08:00:00.000Z", nodes: [{ id: 1, name: 'Seattle old node' }],
-      quality: { checkedAt: '2026-11-26T07:00:00Z', exits: [{ city: 'Seattle', country: 'United States', riskScore: 5 }] } },
+    { ipAddress: "203.0.113.7", lastRequestAt: "2026-11-26T08:00:00.000Z", nodes: [{ id: 1, name: 'Seattle old node', protocol: 'http', host: 'old.example.test', port: 8080 }],
+      quality: { status: 'ok', stable: true, checkedAt: '2026-11-26T07:00:00Z', exits: [{ city: 'Seattle', country: 'United States', riskScore: 5 }] } },
     { ipAddress: "203.0.113.4", lastRequestAt: "2026-11-25T08:00:00.000Z" },
     { ipAddress: "2001:db8:1234:5678:abcd:ef01:2345:6789", lastRequestAt: null },
   ];
   const decorate = job => ({
-    ...job, assignedProxyId: bound || null, canLogoutAllSessions: true, canForceRelogin: true,
+    ...job, assignedProxyId: bound || null, canLogoutAllSessions: hasSession, canForceRelogin: true, sub2apiRateLimited: restricted,
     boundProxyStatus: bound ? "bound" : "direct", boundProxies: nodes.filter(node => node.id === bound),
   });
   let activeJob;
@@ -37,9 +38,21 @@ async page => {
   await page.route("**/api/sub2api/options", route => failList
     ? route.fulfill({ status: 502, json: { error: "代理列表暂时不可用" } })
     : route.fulfill({ json: { proxies: nodes, groups: [], directAccountCount: 2 } }));
-  await page.route("**/api/jobs/*/proxy-history", route => {
+  await page.route(/\/api\/jobs\/[^/]+\/proxy-history(?:\?|$)/, route => {
     check(Boolean(route.request().headers()["x-console-token"]), "history missing authentication");
     check(route.request().url().includes(activeJob.id), "history requested the wrong account");
+    const ip = new URL(route.request().url()).searchParams.get('ip');
+    if (ip) {
+      if (failDetails) return route.fulfill({ status: 502, json: { error: 'IP 详情暂时不可用' } });
+      const item = history.find(item => item.ipAddress === ip);
+      check(item, 'wrong historical IP selected');
+      return route.fulfill({ json: {
+        ipAddress: ip, proxy: { ...item.nodes?.at(-1), ...item },
+        recordedSince: '2026-11-01T00:00:00Z', observedThrough: '2026-11-29T00:00:00Z',
+        totalAccounts: 1, nextOffset: null, accounts: [{ key: 'fixture', email, current: false, lastRequestAt: item.lastRequestAt }],
+        periods: [{ email, status: 'match', from: '2026-11-26T00:00:00Z', to: '2026-11-27T00:00:00Z' }],
+      } });
+    }
     return failHistory ? route.fulfill({ status: 502, json: { error: "历史记录暂时不可用" } })
       : route.fulfill({ json: { history: emptyHistory ? [] : history } });
   });
@@ -53,12 +66,14 @@ async page => {
     });
     await route.fulfill({ response, json: data });
   });
-  await page.route("**/api/jobs/*/proxy-binding", route => {
+  await page.route("**/api/jobs/*/proxy-binding", async route => {
     const request = route.request();
     check(Boolean(request.headers()["x-console-token"]), "missing authentication");
     check(request.url().includes(activeJob.id), "wrong account");
-    const { proxyId } = request.postDataJSON();
+    const { proxyId, relogin } = request.postDataJSON();
     submissions.push(proxyId);
+    modes.push(relogin);
+    if (holdBinding) await new Promise(resolve => { releaseBinding = resolve; });
     if (rejected) return route.fulfill({ status: 409, json: { error: "所选代理已不可用，请重新选择" } });
     bound = proxyId;
     const ip = nodes.find(node => node.id === bound)?.ipAddress;
@@ -100,6 +115,7 @@ async page => {
     await dialog.waitFor({ state: "hidden" });
     await entry.getByText("203.0.113.8").waitFor();
     check(submissions.length === 2 && submissions.every(id => id === 3), "wrong node submitted");
+    check(modes.every(mode => mode === true), 'relogin control did not request relogin explicitly');
   });
   await test("unbinds-and-starts-relogin-from-mobile-dialog", async () => {
     const toast = page.getByRole("button", { name: "关闭操作通知", exact: true });
@@ -121,6 +137,98 @@ async page => {
     check(submissions.at(-1) === 0, "unbind did not request direct mode");
     check(errors.length === 0 && (await page.title()).includes("Helper") && page.url().startsWith("http://127.0.0.1:"), errors.join("; ") || "page identity failed");
     check(await page.locator("vite-error-overlay").count() === 0, "framework overlay visible");
+  });
+  await test('binding-only-works-without-session-and-locks-duplicate-submissions', async () => {
+    hasSession = false;
+    await page.reload();
+    await entry.click();
+    await dialog.getByRole('radio', { name: /Target node/ }).check();
+    check(await dialog.getByRole('button', { name: '切换并重新登录', exact: true }).isDisabled(), 'relogin should still require session');
+    const before = submissions.length;
+    holdBinding = true;
+    try {
+      await dialog.getByRole('button', { name: '仅切换绑定 IP', exact: true }).click();
+      await dialog.getByRole('button', { name: '正在同步绑定…', exact: true }).waitFor();
+      check(await dialog.getByRole('button', { name: '正在同步绑定…', exact: true }).isDisabled(), 'duplicate submit enabled');
+      check(await dialog.getByRole('button', { name: '取消', exact: true }).isDisabled(), 'pending write can dismiss');
+      await page.keyboard.press('Escape');
+      check(await dialog.isVisible(), 'Escape dismissed a pending binding');
+      check(submissions.length === before + 1, 'multiple binding requests');
+      check(modes.at(-1) === false, 'binding-only requested relogin');
+    } finally { holdBinding = false; releaseBinding?.(); }
+    await dialog.waitFor({ state: 'hidden' });
+    await entry.getByText('203.0.113.8').waitFor();
+    await page.getByText('绑定 IP 已同步，现有登录和授权保持不变', { exact: true }).waitFor();
+    await entry.click();
+    await dialog.getByRole('radio', { name: '解除 IP 绑定并改为直连' }).check();
+    await dialog.getByRole('button', { name: '仅切换绑定 IP', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    check(submissions.at(-1) === 0 && modes.at(-1) === false, 'direct change must preserve session too');
+    hasSession = true;
+  });
+  await test('binding-only-retains-selection-on-failure-and-respects-restrictions', async () => {
+    await entry.click();
+    const radio = dialog.getByRole('radio', { name: /Target node/ });
+    await radio.check();
+    rejected = true;
+    await dialog.getByRole('button', { name: '仅切换绑定 IP', exact: true }).click();
+    await dialog.getByRole('alert').getByText('所选代理已不可用，请重新选择').waitFor();
+    check(await radio.isChecked(), 'binding failure cleared target');
+    rejected = false;
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    restricted = true;
+    await page.reload();
+    await entry.click();
+    await dialog.getByRole('radio', { name: /Target node/ }).waitFor();
+    check(await dialog.getByRole('button', { name: '仅切换绑定 IP', exact: true }).isDisabled(), 'restricted account can mutate binding');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    restricted = false;
+    await page.reload();
+  });
+  await test('historical-card-opens-details-and-restores-selection-and-focus', async () => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await entry.click();
+    const radio = dialog.getByRole('radio', { name: /Target node/ });
+    await radio.check();
+    const card = historySection.getByRole('button', { name: '查看历史 IP 203.0.113.7 的详情', exact: true });
+    const before = submissions.length;
+    await card.focus();
+    await page.keyboard.press('Enter');
+    const details = page.getByRole('dialog', { name: 'IP 详情', exact: true });
+    await details.getByText('old.example.test:8080', { exact: true }).waitFor();
+    await details.getByText('不降智', { exact: true }).waitFor();
+    check(await details.getByText('United States · Seattle', { exact: true }).isVisible(), 'saved city missing');
+    await page.screenshot({ path: evidence + '/historical-details-desktop.png' });
+    await details.getByRole('tab', { name: /绑定过的账号/ }).click();
+    await details.getByRole('tabpanel').getByText(email, { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await details.waitFor({ state: 'hidden' });
+    check(await dialog.isVisible() && await radio.isChecked(), 'detail close reset parent selection');
+    check(await card.evaluate(el => document.activeElement === el), 'focus did not return to history card');
+    check(submissions.length === before, 'detail click submitted a proxy change');
+    await page.setViewportSize({ width: 375, height: 812 });
+    for (const button of await dialog.locator('.bound-ip-actions button').all()) {
+      const rect = await button.boundingBox();
+      check(rect && rect.y >= 0 && rect.y + rect.height <= 812 && rect.height >= 44, 'mobile action is clipped or too small');
+    }
+    await page.screenshot({ path: evidence + '/binding-only-mobile.png' });
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  });
+  await test('deleted-historical-IP-details-retry-offline-and-mobile', async () => {
+    failList = true; failDetails = true;
+    await entry.click();
+    await historySection.getByRole('button', { name: '查看历史 IP 203.0.113.4 的详情', exact: true }).click();
+    const details = page.getByRole('dialog', { name: 'IP 详情', exact: true });
+    await details.getByRole('alert').getByText('IP 详情暂时不可用').waitFor();
+    failDetails = false;
+    await details.getByRole('button', { name: '重试', exact: true }).click();
+    await details.getByText('不降智', { exact: true }).waitFor();
+    check(await details.getByText('原始地址未记录', { exact: true }).isVisible(), 'missing metadata invented connection');
+    check(await details.evaluate(el => el.scrollWidth <= el.clientWidth), 'details horizontally overflow');
+    await page.screenshot({ path: evidence + '/historical-details-mobile.png' });
+    await details.getByRole('button', { name: '关闭 IP 详情', exact: true }).click();
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    failList = false;
   });
   await test('history-search-finds-saved-name-city-and-IP', async () => {
     await entry.click();
@@ -175,6 +283,10 @@ async page => {
     check(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 150), "long history did not get its own scroll area");
     await historySection.getByText("192.0.2.25", { exact: true }).scrollIntoViewIfNeeded();
     check(await historySection.getByText("192.0.2.25", { exact: true }).isVisible(), "oldest entry inaccessible");
+    for (const button of await dialog.locator('.bound-ip-actions button').all()) {
+      const rect = await button.boundingBox();
+      check(rect && rect.y >= 0 && rect.y + rect.height <= 667, 'long history pushes actions off screen');
+    }
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     check(errors.length === 0, errors.join("; "));

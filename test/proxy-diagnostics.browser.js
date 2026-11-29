@@ -8,9 +8,9 @@ async page => {
     latencyMs: 23, chatgpt: { status: 'ok', latencyMs: 51, httpStatus: 200 }, exits: [{ ip, city, region: 'Washington', country: 'United States', countryCode: 'US', riskScore: 7, riskLevel: 'low' }] });
   const nodes = [
     { id: 7, name: 'Seattle HTTP', protocol: 'http', host: 'one.test', port: 8080, ipAddress: '203.0.113.7', city: 'Seattle', quality: report('Seattle','203.0.113.7') },
-    { id: 8, name: 'Seattle SOCKS', protocol: 'socks5', host: 'two.test', port: 1080, ipAddress: '203.0.113.7' },
+    { id: 8, name: 'Seattle SOCKS', protocol: 'socks5', host: 'two.test', port: 1080, ipAddress: '203.0.113.8' },
     { id: 9, name: 'Tokyo node', protocol: 'https', host: 'three.test', port: 8443, ipAddress: '203.0.113.9', city: 'Tokyo', quality: report('Tokyo','203.0.113.9') },
-  ].map(node => ({ ...node, status: 'active', availableForBinding: true, accountCount: 1, historicalAccountCount: 4, lastRequestAt: '2026-11-28T00:30:00Z', ipCostCny: 3.5 }));
+  ].map(node => ({ ...node, status: 'active', availableForBinding: true, accountCount: 1, historicalAccountCount: 4, lastRequestAt: '2026-11-28T00:30:00Z', ipCostCny: 3.5, ipAddedAt: '2026-01-02T03:04:05Z' }));
   await page.route(/\/api\/sub2api\/(?:settings|monitor)$/, route => route.fulfill({ json: { configured: true, enabled: false, hasAdminApiKey: true,
     config: { baseUrl: 'https://pool.example.test' }, profiles: [{ id: 'default', name: 'Default' }], activeProfileId: 'default' } }));
   await page.route('**/api/account-proxy-settings', route => route.fulfill({ json: { settings: { mode: 'sub2api', proxyUrl: '', allowDirectFallback: false } } }));
@@ -27,6 +27,16 @@ async page => {
     node.quality = report('Seattle', node.ipAddress); node.city = 'Seattle';
     return route.fulfill({ json: { result: node.quality } });
   });
+  await page.route(/\/api\/sub2api\/proxies\/\d+\/history(?:\?|$)/, route => route.fulfill({json:{
+    ipAddress:'203.0.113.7', recordedSince:'2026-11-01T00:00:00Z', observedThrough:'2026-11-29T00:00:00Z', totalAccounts:2,nextOffset:null,truncated:false,
+    accounts:[{key:'a',email:'alice@example.test',current:true,lastRequestAt:'2026-11-28T00:00:00Z'},{key:'b',email:'bob@example.test',current:false,lastRequestAt:null}],
+    periods:[{email:'alice@example.test',status:'mismatch',from:'2026-11-20T00:00:00Z',to:'2026-11-29T00:00:00Z'},
+      {email:'alice@example.test',status:'match',from:'2026-11-10T00:00:00Z',to:'2026-11-20T00:00:00Z'},
+      {email:'bob@example.test',status:'pending',from:'2026-11-06T00:00:00Z',to:'2026-11-07T00:00:00Z'},
+      {email:'bob@example.test',status:'unknown',from:'2026-11-07T00:00:00Z',to:'2026-11-08T00:00:00Z'},
+      {email:'bob@example.test',status:'error',from:'2026-11-08T00:00:00Z',to:'2026-11-09T00:00:00Z'},
+      {email:null,status:'unused',from:'2026-11-01T00:00:00Z',to:'2026-11-10T00:00:00Z'}]
+  }}));
   await page.setViewportSize({ width: 1440, height: 1000 }); await page.reload();
   const open = async () => { await page.getByRole('region', { name: '代理 IP 配置', exact: true }).getByRole('button', { name: '配置', exact: true }).click(); };
   const dialog = page.getByRole('dialog', { name: '代理 IP 配置与检测', exact: true });
@@ -37,14 +47,14 @@ async page => {
     const count = dialog.getByLabel('可分配代理 IP 数量', { exact: true });
     const refresh = () => dialog.getByRole('button', { name: '读取代理', exact: true }).click();
     const expectCount = async value => { await page.waitForFunction(value => [...document.querySelectorAll('[aria-label="可分配代理 IP 数量"]')].every(el => el.textContent === `可分配 ${value} 个 IP`), value); };
-    await expectCount(2); check(await summary.innerText() === '可分配 2 个 IP', 'summary missing or aliases counted twice');
+    await expectCount(3); check(await summary.innerText() === '可分配 3 个 IP', 'summary missing or aliases counted twice');
     await dialog.getByRole('searchbox', { name: '搜索代理列表' }).fill('Tokyo');
-    check(await count.innerText() === '可分配 2 个 IP', 'search changed overall count');
+    check(await count.innerText() === '可分配 3 个 IP', 'search changed overall count');
     await dialog.getByRole('searchbox', { name: '搜索代理列表' }).fill('');
     const saved = nodes.map(node => structuredClone(node));
     try {
       nodes[0].allocationPaused = true; nodes[0].availableForBinding = false;
-      await refresh(); await expectCount(2); // The same exit still has an eligible SOCKS node.
+      await refresh(); await expectCount(2); // Only the manually paused IP is excluded.
       nodes[1].iproyal = { usageCooldownPaused: true, autoAllocationPaused: true }; nodes[1].availableForBinding = false;
       await refresh(); await expectCount(1);
       await count.scrollIntoViewIfNeeded(); await page.screenshot({ path: evidence + '/available-ip-desktop.png' });
@@ -57,7 +67,7 @@ async page => {
       await refresh(); await expectCount(0);
       nodes[2].iproyal = { autoAllocationPaused: true }; await refresh(); await expectCount(0);
       nodes.splice(0); await refresh(); await expectCount(0);
-      nodes.push(...saved.map(node => structuredClone(node))); await refresh(); await expectCount(2);
+      nodes.push(...saved.map(node => structuredClone(node))); await refresh(); await expectCount(3);
     } finally { nodes.splice(0, nodes.length, ...saved); await refresh(); }
     await dialog.getByRole('button', { name: '关闭代理 IP 配置', exact: true }).click();
     await summary.scrollIntoViewIfNeeded(); await page.screenshot({ path: evidence + '/available-ip-summary-desktop.png' });
@@ -76,29 +86,88 @@ async page => {
   await test('searches-IP-name-city-and-node-id', async () => {
     const search = dialog.getByRole('searchbox', { name: '搜索代理列表' });
     await search.fill('Tokyo'); check(await dialog.locator('.proxy-management-card').count() === 1, 'city filter');
-    await search.fill('Seattle 8'); check(await dialog.locator('.proxy-management-card').count() === 1, 'name/id filter');
+    await search.fill('Seattle #8'); check(await dialog.locator('.proxy-management-card').count() === 1, 'name/id filter');
     await search.fill('not-found'); await dialog.getByText('没有匹配的代理').waitFor();
     await search.fill('203.0.113.7'); check(await dialog.locator('.proxy-management-card').count() === 1, 'IP filter'); await search.fill('');
   });
-  await test('selects-exact-node-tests-once-and-restores-saved-result', async () => {
-    await card.getByRole('combobox', { name: '检测节点 · 203.0.113.7', exact: true }).click();
-    await card.getByRole('option', { name: /Seattle SOCKS/ }).click();
-    await card.getByRole('button', { name: '检测 203.0.113.7 · Seattle SOCKS 的代理质量', exact: true }).click();
-    await card.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
-    check(checks.length === 1 && checks[0].proxyId === 8, 'wrong or duplicate diagnostic request');
+  const second = dialog.locator('.proxy-management-card').filter({ has: page.getByRole('button', { name: '编辑代理 203.0.113.8', exact: true }) });
+  await test('one-protocol-per-card-tests-exact-IP-and-restores-saved-result', async () => {
+    check(await dialog.getByRole('combobox', { name: /检测节点/ }).count() === 0, 'unnecessary node selector');
+    await second.getByRole('button', { name: '检测 203.0.113.8 · Seattle SOCKS 的代理质量', exact: true }).click();
+    await second.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
+    check(checks.length === 1 && checks[0].proxyId === 8, 'wrong diagnostic target');
     await dialog.getByRole('button', { name: '关闭代理 IP 配置', exact: true }).click(); await open();
-    await card.getByRole('combobox', { name: '检测节点 · 203.0.113.7', exact: true }).click();
-    await card.getByRole('option', { name: /Seattle SOCKS/ }).click();
-    await card.getByRole('button', { name: '查看 203.0.113.7 · Seattle SOCKS 的代理出口', exact: true }).click();
-    await card.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
+    await second.getByRole('button', { name: '查看 203.0.113.8 · Seattle SOCKS 的代理出口', exact: true }).click();
+    await second.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
     check(checks.length === 1, 'reopening triggers another check');
   });
   await test('failure-keeps-last-saved-result-visible', async () => {
     fail = true;
-    await card.getByRole('button', { name: '检测 203.0.113.7 · Seattle SOCKS 的代理质量', exact: true }).click();
-    await card.getByRole('alert').getByText('检测服务暂时不可用').waitFor();
-    await card.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
+    await second.getByRole('button', { name: '检测 203.0.113.8 · Seattle SOCKS 的代理质量', exact: true }).click();
+    await second.getByRole('alert').getByText('检测服务暂时不可用').waitFor();
+    await second.getByText('United States · Washington · Seattle', { exact: true }).waitFor();
     fail = false;
+  });
+  await test('added-date-equal-cards-and-history-dialog', async () => {
+    const heights=await dialog.locator('.proxy-management-card').evaluateAll(cards=>cards.map(el=>el.getBoundingClientRect().height));
+    check(heights.length===3 && Math.max(...heights)-Math.min(...heights)<1, 'cards have different heights');
+    check(await card.locator('.proxy-card-added time').getAttribute('datetime')==='2026-01-02T03:04:05Z','added date missing');
+    check(!/全部启用|[0-9]+\/[0-9]+ 启用|已停分配/.test(await dialog.innerText()),'multi-protocol summary remains');
+    const trigger=card.getByRole('button',{name:'查看 203.0.113.7 的使用记录',exact:true});
+    await trigger.click();
+    const history=page.getByRole('dialog',{name:'IP 使用记录',exact:true});
+    await history.getByText('不降智',{exact:true}).waitFor();
+    await history.getByText('降智',{exact:true}).waitFor();
+    await history.getByText('未使用',{exact:true}).waitFor();
+    await page.screenshot({path:evidence+'/proxy-history-desktop.png'});
+    await history.getByRole('tab',{name:/绑定过的账号/}).click();
+    await history.getByText('bob@example.test',{exact:true}).waitFor();
+    await page.setViewportSize({width:375,height:812});
+    check(await history.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'history overflows mobile');
+    await page.screenshot({path:evidence+'/proxy-history-mobile.png'});
+    await page.keyboard.press('Escape'); await history.waitFor({state:'hidden'});
+    check(await trigger.evaluate(el=>el===document.activeElement),'history did not restore focus');
+  });
+  await test('six-state-filter-search-reset-and-duration', async () => {
+    await card.getByRole('button',{name:'查看 203.0.113.7 的使用记录',exact:true}).click();
+    const history=page.getByRole('dialog',{name:'IP 使用记录',exact:true});
+    await history.getByRole('button',{name:'全部 6',exact:true}).waitFor();
+    const list=history.locator('.proxy-history-periods');
+    for(const [label,state] of [['不降智','match'],['降智','mismatch'],['待检测','pending'],['结果不确定','unknown'],['检测失败','error'],['未使用','unused']]){
+      const chip=history.getByRole('button',{name:label+' 1',exact:true});
+      await chip.click();
+      check(await chip.getAttribute('aria-pressed')==='true','selected state is not exposed');
+      check(await list.locator('li').count()===1 && await list.locator('.state-'+state).count()===1,'wrong state result');
+      await chip.click(); check(await list.locator('li').count()===6,'second click did not restore all states');
+    }
+    await history.getByRole('searchbox',{name:'筛选时间段账号'}).fill('bob@example.test');
+    check(await list.locator('li').count()===3,'account filter mismatch');
+    await history.getByRole('button',{name:'不降智 1',exact:true}).click();
+    await history.getByText('没有匹配当前筛选条件的记录',{exact:true}).waitFor();
+    await history.getByRole('button',{name:'显示全部时间段',exact:true}).click();
+    check(await list.locator('li').count()===6,'empty-result reset failed');
+    await list.locator('.state-match').getByText('10 天',{exact:true}).waitFor();
+    await history.getByRole('button',{name:'检测失败 1',exact:true}).click();
+    await history.getByRole('combobox',{name:'时间范围',exact:true}).selectOption('7');
+    await history.getByRole('button',{name:'全部 6',exact:true}).waitFor();
+    check(await list.locator('li').count()===6,'date range retained stale status filter');
+    await page.screenshot({path:evidence+'/proxy-history-six-states-mobile.png'});
+    await page.keyboard.press('Escape'); await history.waitFor({state:'hidden'});
+  });
+  await test('fixed-history-and-footer-survive-card-content-scroll', async () => {
+    await card.scrollIntoViewIfNeeded();
+    const inspect=()=>card.evaluate(el=>{
+      const rect=el.getBoundingClientRect(),history=el.querySelector('.proxy-history-trigger').getBoundingClientRect(),footer=el.querySelector('.proxy-card-footer').getBoundingClientRect();
+      return {height:rect.height,historyTop:history.top-rect.top,footerTop:footer.top-rect.top,footerBottom:footer.bottom-rect.top};
+    });
+    const before=await inspect();
+    await card.locator('.proxy-card-content').evaluate(el=>{el.scrollTop=el.scrollHeight;});
+    const after=await inspect();
+    check(before.height===after.height && Math.abs(before.historyTop-after.historyTop)<1 && Math.abs(before.footerTop-after.footerTop)<1,'scroll moved fixed controls');
+    check(after.footerBottom<=after.height+1,'footer clipped outside card');
+    const heights=await dialog.locator('.proxy-management-card').evaluateAll(cards=>cards.map(el=>el.getBoundingClientRect().height));
+    check(Math.max(...heights)-Math.min(...heights)<1,'mobile cards differ in height');
+    await page.screenshot({path:evidence+'/proxy-card-fixed-controls-mobile.png'});
   });
   await test('mobile-layout-controls-and-runtime-health', async () => {
     await page.setViewportSize({ width: 375, height: 812 });

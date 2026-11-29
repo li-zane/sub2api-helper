@@ -64,7 +64,7 @@ try {
   await api('/api/sub2api/settings', 'POST', { config: { baseUrl: `http://127.0.0.1:${remote.address().port}`, adminApiKey: 'fixture' } });
   await api(route, 'PUT', { enabled: true });
   await settled();
-  assert.deepEqual(writes, [{ name: '8123-1' }]);
+  assert.deepEqual(writes, [{ expires_at: 1798761600 }, { name: '8123-1' }]);
   assert.equal((await listing()).proxies[0].iproyal.gb_balance, 0);
   assert.equal((await listing()).proxies[0].iproyal.expiresAt, '2027-01-01T00:00:00.000Z');
   boundAccount.last_used_at = new Date().toISOString();
@@ -91,7 +91,7 @@ try {
   assert.equal(blocked.status, 409);
   assert.match((await blocked.json()).error, /没有允许新分配的代理/);
   assert.equal(boundAccount.proxy_id, 17, 'automatic gate must preserve existing remote bindings');
-  assert(writes.every(patch => Object.keys(patch).join() === 'name'), 'inspection must not disable nodes');
+  assert(writes.every(patch => ['name', 'expires_at'].includes(Object.keys(patch).join())), 'inspection must not disable nodes');
   balance = 31; await api(route, 'POST'); await settled();
   assert.equal((await listing()).proxies[0].availableForBinding, true);
   await api(policy, 'PUT', { allocationPaused: true });
@@ -109,7 +109,7 @@ try {
     headers: { 'x-console-token': token, 'content-type': 'application/json' }, body: JSON.stringify({ text: 'cooldown@example.test' }) });
   assert.equal(usageBlocked.status, 409);
   assert.equal(boundAccount.proxy_id, 17);
-  assert(writes.every(patch => Object.keys(patch).join() === 'name'));
+  assert(writes.every(patch => ['name', 'expires_at'].includes(Object.keys(patch).join())));
   await api(policy, 'PUT', { allocationPaused: true });
   await api(route, 'PUT', { usageCooldownEnabled: false }); await settled();
   assert.equal((await listing()).proxies[0].iproyal.usageCooldownPaused, false);

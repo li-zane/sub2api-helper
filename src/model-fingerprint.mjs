@@ -522,7 +522,19 @@ export class ModelFingerprintService {
         const sequenceAdvanced = results.length > 0 && results.every(r => r.samplingComplete || method === 'candy' && r.responseComplete);
         if (precheck) precheck.sequenceAdvanced = sequenceAdvanced;
         const conclusion = fingerprintRoundConclusion(precheck?.fallbackFailure ? "error" : aggregateFingerprint(results), precheck);
-        this.recordResult(entry, { signature, backend, method, ...conclusion, sequencePosition:method === 'regex' && !sequenceAdvanced ? null : step.position, usage:aggregateRequestUsage(roundModels({precheck,models:results})), identities, routingIdentities, checkedAt: new Date(this.now()).toISOString(), durationMs: this.now() - startedAt, source, models: results });
+        const routeGroups = new Map();
+        for (const account of accounts) {
+          const ip = account.fingerprintRoute?.ipAddress;
+          if (!ip) continue;
+          if (!routeGroups.has(ip)) routeGroups.set(ip, []);
+          routeGroups.get(ip).push(String(account.id));
+        }
+        const proxyResults = [...routeGroups].flatMap(([ipAddress, ids]) => {
+          const samples = results.filter(result => ids.includes(String(result.accountId)));
+          return samples.length ? [{ ipAddress, accountId: ids.sort().join(','),
+            status: routeGroups.size === 1 && ids.length === accounts.length ? conclusion.status : aggregateFingerprint(samples) }] : [];
+        });
+        this.recordResult(entry, { signature, backend, method, ...conclusion, proxyResults, sequencePosition:method === 'regex' && !sequenceAdvanced ? null : step.position, usage:aggregateRequestUsage(roundModels({precheck,models:results})), identities, routingIdentities, checkedAt: new Date(this.now()).toISOString(), durationMs: this.now() - startedAt, source, models: results });
         if (overloadResumeId && entry.overloadResume?.id === overloadResumeId) entry.overloadResume.recheckPending = false;
         this.onVerdict(email, entry.result.checkedAt, entry.result.status, entry.result);
         if (importRunId) entry.lastImportRunId = importRunId;

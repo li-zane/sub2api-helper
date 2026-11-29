@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { normalizeProxyInput } from '../web/src/proxy-input.mjs';
 
 const error = (status, message) => Object.assign(new Error(message), { status });
+export const proxyExpiryTime = value => typeof value === 'number' && Number.isFinite(value)
+  ? value * 1000 : typeof value === 'string' && value.trim() ? Date.parse(value) : NaN;
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const connection = proxy => ({
   name: String(proxy.name ?? ''), protocol: String(proxy.protocol || 'http'), host: String(proxy.host ?? ''),
@@ -52,6 +54,29 @@ export function createProxyEditor({ request }) {
 
   return {
     async get(config, id) { return publicEdit(config, await read(config, id)); },
+    async syncExpiryForInventory(config, node, expiresAt, addressOf) {
+      const time = proxyExpiryTime(expiresAt), id = Number(node.id);
+      if (!Number.isFinite(time) || time <= 0) throw error(400, '供应商有效期无效');
+      const expires_at = Math.floor(time / 1000);
+      const observed = await read(config, id);
+      if (!addressOf(node) || addressOf(observed) !== addressOf(node)) throw error(409, '代理已变化，下一轮重新匹配');
+      return mutate(config, id, { revision: revision(config, observed) }, '同步有效期', async current => {
+        if (Math.floor(proxyExpiryTime(current.expires_at) / 1000) === expires_at) return;
+        let saved;
+        try {
+          const payload = await request(config, `/api/v1/admin/proxies/${id}`, {
+            method: 'PUT', timeoutMs: 30_000, body: JSON.stringify({ expires_at }),
+          });
+          saved = payload?.data ?? payload;
+        } catch (e) {
+          if (e.remoteStatus >= 400 && e.remoteStatus < 500) throw error(502, '号池拒绝同步有效期');
+        }
+        if (Number(saved?.id) === id && Math.floor(proxyExpiryTime(saved.expires_at) / 1000) === expires_at) return;
+        const actual = await read(config, id).catch(() => null);
+        if (actual && addressOf(actual) === addressOf(node) && Math.floor(proxyExpiryTime(actual.expires_at) / 1000) === expires_at) return;
+        throw error(502, '代理有效期待重新核对');
+      });
+    },
     async renameForInventory(config, node, name, addressOf) {
       const id = Number(node.id);
       const observed = await read(config, id);

@@ -25,7 +25,7 @@ export function ProxyAllocationControl({ node, request, onSaved, disabled }) {
       aria-busy={pending} disabled={disabled || pending || auto}
       title={auto ? node.iproyal?.usageCooldownPaused ? '单 IP 新增用量超限，冷却期间暂停新分配和轮转选入' : '订单余额达到阈值，巡检自动暂停新分配' : '仅影响新分配，已有绑定继续使用'}
       onClick={() => save({ allocationPaused: !node.allocationPaused })}>
-      <span className="proxy-management-switch-text">{pending ? '保存中' : node.iproyal?.usageCooldownPaused ? '用量冷却' : auto ? '流量暂停' : '参与分配'}</span>
+      <span className="proxy-management-switch-text">{pending ? '保存中' : node.iproyal?.usageCooldownPaused ? '用量冷却' : auto ? '余额不足' : node.allocationPaused ? '暂停分配' : '允许分配'}</span>
       <span className="proxy-management-switch-track" aria-hidden="true"><span className="proxy-management-switch-thumb" /></span>
     </button>
     {node.allocationPaused && auto && <small>手动暂停已保留</small>}
@@ -47,7 +47,7 @@ export function ProxyCostControl({ node, request, onSaved, disabled }) {
       onChange={e => setDraft(e.target.value)} /></label>
     {!synced && <button type="submit" className="secondary-button compact-btn" disabled={disabled || pending || draft === null}>
       {pending ? '保存中…' : '保存成本'}</button>}
-    <small>{synced ? '随 IPRoyal 巡检同步' : '同一出口 IP 共用一份成本'}</small>
+    <small>{synced ? '随 IPRoyal 巡检同步' : '当前购买周期的 IP 成本'}</small>
     {error && <small role="alert" className="proxy-management-node-error">{error}</small>}
   </form>;
 }

@@ -8,7 +8,7 @@ async page => {
   });
   const nodes = [
     { id: 7, name: 'HTTP node', protocol: 'http', host: 'one.test', port: 8080, ipAddress: '203.0.113.7', username: 'saved-user', hasPassword: true, accountCount: 3 },
-    { id: 8, name: 'SOCKS node', protocol: 'socks5h', host: 'two.test', port: 1080, ipAddress: '203.0.113.7', username: '', hasPassword: false, accountCount: 3 },
+    { id: 8, name: 'SOCKS node', protocol: 'socks5h', host: 'two.test', port: 1080, ipAddress: '203.0.113.8', username: '', hasPassword: false, accountCount: 3 },
     { id: 9, name: 'Solo node', protocol: 'https', host: 'solo.test', port: 8443, ipAddress: '203.0.113.9', username: '', hasPassword: false, accountCount: 0 },
   ];
   nodes.forEach(node => { node.status = 'active'; node.allocationPaused = false; node.ipCostCny = 3.8; });
@@ -95,8 +95,8 @@ async page => {
     await toggle.uncheck();
     await parent.getByText(/剩余 0\.00 GB/).waitFor();
     await parent.getByText(/有效期剩余 2 天/).waitFor();
-    await parent.getByText('历史绑定 7 个账号', { exact: true }).waitFor();
-    check(await parent.locator('time[datetime="2026-11-21T02:15:00.000Z"]').count() === 1, 'shared exit should display one request timestamp');
+    await parent.getByRole('button', { name: '查看 203.0.113.7 的使用记录', exact: true }).waitFor();
+    check(await parent.locator('time[datetime="2026-11-21T02:15:00.000Z"]').count() === 2, 'each IP displays its request timestamp');
     await page.screenshot({ path: evidence + '/iproyal-patrol.png' });
   });
   await test('patrol settings save interval, order threshold and exchange rate while preserving dirty draft', async () => {
@@ -143,7 +143,7 @@ async page => {
     await parent.getByRole('button', { name: '读取代理', exact: true }).click();
     await card.getByText(/单 IP 新增上报：51000.00 MB/).waitFor();
     check(await card.getByRole('switch', { name: '参与分配 · HTTP node · #7', exact: true }).isDisabled(), 'cooled IP remains selectable');
-    check(await card.getByRole('switch', { name: '参与分配 · SOCKS node · #8', exact: true }).isDisabled(), 'protocol alias did not cool down');
+    check(await parent.getByRole('switch', { name: '参与分配 · SOCKS node · #8', exact: true }).isDisabled(), 'protocol alias did not cool down');
     check(await parent.getByRole('switch', { name: '参与分配 · Solo node · #9', exact: true }).isEnabled(), 'cooldown leaked to other IP');
     await card.scrollIntoViewIfNeeded(); await page.screenshot({ path: evidence + '/iproyal-usage-cooldown-desktop.png' });
     for (const node of nodes.slice(0, 2)) { node.iproyal.autoAllocationPaused = false; node.iproyal.usageCooldownPaused = false; node.iproyal.ipUsage.cooldownUntil = null; }
@@ -164,7 +164,7 @@ async page => {
     check(await cost.inputValue() === '5.25', 'failure erased cost draft');
     rejectPolicy = false; await card.getByRole('button', { name: '保存成本', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.proxy-cost-control button')?.disabled && !document.querySelector('.proxy-cost-control input')?.disabled);
-    check(nodes[0].allocationPaused && nodes[1].ipCostCny === 5.25 && !nodes[1].allocationPaused, 'cost or node pause leaked across policies');
+    check(nodes[0].allocationPaused && nodes[1].ipCostCny === 3.8 && !nodes[1].allocationPaused, 'cost or node pause leaked across policies');
     check(Object.keys(policyWrites.at(-1).patch).join() === 'ipCostCny', 'cost save overwrote manual policy');
     await toggle.click();
     await page.waitForFunction(() => document.querySelector('[aria-label="参与分配 · HTTP node · #7"]')?.getAttribute('aria-checked') === 'true');
@@ -190,9 +190,9 @@ async page => {
     check((await dialog.getByLabel('密码（可选）', { exact: true }).getAttribute('placeholder')).includes('留空保留'), 'password retention hint missing');
     await page.screenshot({ path: evidence + '/proxy-edit-desktop.png' });
   });
-  await test('shared-ip-selector-loads-the-correct-node', async () => {
-    await dialog.getByRole('combobox', { name: '选择代理节点', exact: true }).click();
-    await page.getByRole('option', { name: /SOCKS node/ }).click();
+  await test('separate-IP-card-loads-the-correct-proxy', async () => {
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await parent.getByRole('button', {name:'编辑代理 203.0.113.8', exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.proxy-edit-dialog input')?.value === 'SOCKS node');
     check(reads.at(-1) === 8, 'wrong node ID was requested');
     check(await dialog.getByLabel('端口 *', { exact: true }).inputValue() === '1080', 'node port was not updated');
@@ -234,12 +234,12 @@ async page => {
     await dialog.getByRole('button', { name: '保存修改', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
     check(writes.at(-1).id === 7 && writes.at(-1).body.password === '', 'explicit password clear was lost');
   });
-  await test('list switches one shared-IP node in place and preserves its previous state on failure', async () => {
-    const card = parent.locator('.proxy-management-card').filter({ has: page.getByRole('button', { name: '编辑代理 203.0.113.7', exact: true }) });
+  await test('IP enable switch preserves previous state on failure', async () => {
+    const card = parent.locator('.proxy-management-card').filter({ has: page.getByRole('button', { name: '编辑代理 203.0.113.8', exact: true }) });
     const toggle = card.getByRole('switch', { name: /^代理启用状态 · Updated SOCKS/ });
-    const sibling = card.getByRole('switch', { name: /^代理启用状态 · HTTP node/ });
-    check(await card.getByRole('switch', { name: /^代理启用状态/ }).count() === 2, 'shared IP does not have independent node switches');
-    await card.getByText('全部启用', { exact: true }).waitFor();
+    const sibling = parent.getByRole('switch', { name: /^代理启用状态 · HTTP node/ });
+    check(await card.getByRole('switch', { name: /^代理启用状态/ }).count() === 1, 'IP card should have one enable switch');
+    await card.getByText('已启用', { exact: true }).waitFor();
     check(await toggle.getAttribute('aria-checked') === 'true', 'active node switch starts unchecked');
     rejectStatus = true;
     await toggle.press('Space');
@@ -251,11 +251,11 @@ async page => {
     check(statusWrites.length === 1, 'pending switch replayed a write');
     rejectStatus = false;
     await toggle.click();
-    await card.getByText('1/2 启用', { exact: true }).waitFor();
+    await card.getByText('已停用', { exact: true }).waitFor();
     check(await toggle.getAttribute('aria-checked') === 'false', 'confirmed disable did not update the switch');
     check(await sibling.getAttribute('aria-checked') === 'true', 'switch changed a sibling node');
     check(await card.getByRole('alert').count() === 0, 'retry did not clear the inline error');
-    check((await card.locator('.segment-count-pill').innerText()) === '3 个 OAuth 账号', 'toggle changed the binding count');
+    check((await card.locator('.proxy-card-identity').innerText()).includes('3 个账号'), 'toggle changed the binding count');
     check(await dialog.count() === 0, 'toggling from management opened the editor');
     await page.locator('.toast-dismiss').evaluateAll(buttons => buttons.forEach(button => button.click()));
     await page.locator('.toast-dismiss').first().waitFor({ state: 'hidden' });
@@ -267,7 +267,7 @@ async page => {
     await toggle.scrollIntoViewIfNeeded();
     await page.screenshot({ path: evidence + '/proxy-management-mobile.png' });
     await toggle.press('Enter');
-    await card.getByText('全部启用', { exact: true }).waitFor();
+    await card.getByText('已启用', { exact: true }).waitFor();
     check(await toggle.getAttribute('aria-checked') === 'true', 'keyboard re-enable did not restore the node');
     check(await parent.locator('.proxy-segment-bar.unassigned').getByRole('switch').count() === 0, 'direct connection has an unexpected switch');
     await page.setViewportSize({ width: 1440, height: 1000 });
@@ -301,9 +301,7 @@ async page => {
   });
   await test('delete-confirms-selected-node-and-preserves-its-ip-siblings', async () => {
     const confirm = page.getByRole('dialog', { name: '删除代理', exact: true });
-    await ip.click();
-    await dialog.getByRole('combobox', { name: '选择代理节点' }).click();
-    await page.getByRole('option', { name: /Updated SOCKS/ }).click();
+    await parent.getByRole('button', {name:'编辑代理 203.0.113.8', exact:true}).click();
     await page.waitForFunction(() => document.querySelector('.proxy-edit-dialog input')?.value === 'Updated SOCKS');
     const remove = dialog.getByRole('button', { name: '删除代理', exact: true });
     await remove.click();

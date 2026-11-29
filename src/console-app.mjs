@@ -86,7 +86,7 @@ import { createJobListService } from "./job-list-service.mjs";
 import { accountHealth } from "./account-health.mjs";
 import { AccountSessionResets, sessionResetPending, sessionResetBlocksAutomation, resetCredentialUpdate, normalizeSessionResetDelay } from "./account-session-reset.mjs";
 import { createProxyImporter, listAllSub2ApiProxies } from "./sub2api-proxy-create.mjs";
-import { createProxyEditor } from "./sub2api-proxy-edit.mjs";
+import { createProxyEditor, proxyExpiryTime } from "./sub2api-proxy-edit.mjs";
 import { addressOf, createIproyalPatrol, dashboardSource } from "./iproyal-patrol.mjs";
 import { poolAccountError } from "../web/src/pool-account-error.mjs";
 import { ProxyRotation, rankRotationExits, rebindPoolProxies, rotationCityKey } from "./proxy-rotation.mjs";
@@ -218,6 +218,11 @@ export function createConsoleApp(options = {}) {
         book.savePolicy(poolKey(config), node.id, proxyIpKey(node), node.created_at || node.createdAt, { ipCostCny }));
       accountProxyAssignmentPromise = change;
       await change;
+    },
+    syncExpiry: async ({config}, node, expiresAt) => {
+      await sub2ApiProxyEditor.syncExpiryForInventory(config, node, expiresAt, addressOf);
+      sub2ApiProxyStateCache.delete(`${monitorBackendIdentity(config)}:${node.id}`);
+      invalidateSub2ApiAccountStatusCache();
     },
   });
   const accountTagCatalog = createAccountTagCatalog(path.join(OUTPUT_ROOT, "account-tag-options.json"));
@@ -589,7 +594,9 @@ export function createConsoleApp(options = {}) {
   const fingerprintAccountReader = createFingerprintAccountReader(requestSub2Api);
   async function readFingerprintAccount(config, id) {
     const account = await fingerprintAccountReader(config, id);
-    return { ...account, group_ids: sub2ApiAccountGroupIds(account), fingerprintCooling: overloadCooldown.ownsPause(sub2ApiAccountEmail(account), account.id) || degradationCooldown.ownsPause(sub2ApiAccountEmail(account), account.id) };
+    const proxy = { id: Number(account.proxy_id), url: account.fingerprintProxyUrl, ipAddress: account.fingerprintProxyAddress };
+    const exit = !account.parent_account_id && proxy.id && proxy.url ? confirmedExit(proxyDiagnostics.get(monitorBackendIdentity(config), proxy)) : null;
+    return { ...account, ...(exit ? {fingerprintRoute:{proxyId:proxy.id,ipAddress:exit.ip}} : {}), group_ids: sub2ApiAccountGroupIds(account), fingerprintCooling: overloadCooldown.ownsPause(sub2ApiAccountEmail(account), account.id) || degradationCooldown.ownsPause(sub2ApiAccountEmail(account), account.id) };
   }
   const fingerprintSampler = createFingerprintSampler({ getAccount: readFingerprintAccount, getProxies: listSub2ApiProxies,
     testUrl: process.env.NODE_ENV === "test" ? process.env.TOSUB2_FINGERPRINT_TEST_URL : undefined });
@@ -1387,13 +1394,30 @@ export function createConsoleApp(options = {}) {
       const body = await readJson(req);
       const config = sub2ApiSettingsConfig;
       const result = await importSub2ApiProxies(config, body);
-      void iproyal.run();
+      void iproyal.run({ afterCurrent: true });
       // Refresh cached choices independently; creation results must survive a read failure.
       try {
         const proxies = await listSub2ApiProxies(config);
         proxyDiagnostics.enqueue(monitorBackendIdentity(config), proxies);
       } catch {}
       sendJson(res, 200, result);
+      return;
+    }
+
+    const proxyHistoryMatch = /^\/api\/sub2api\/proxies\/(\d+)\/history$/.exec(requestUrl.pathname);
+    if (proxyHistoryMatch && req.method === 'GET') {
+      const config = sub2ApiSettingsConfig;
+      const range = proxyHistoryRange(requestUrl.searchParams);
+      const sequence = ++proxyObservationSequence;
+      const [catalog,listing] = await Promise.all([
+        listAllSub2ApiProxies(requestSub2Api, config), listSub2ApiAccounts(config, {withMeta:true}),
+      ]);
+      const byId = new Map(normalizeSub2ApiProxyList(catalog).map(proxy=>[proxy.id,proxy]));
+      const proxy = byId.get(Number(proxyHistoryMatch[1]));
+      if (!proxy) throw httpError(404, '代理已不存在');
+      if (listing.complete) observePoolBindings(config, sequence, listing.accounts, byId);
+      sendJson(res, 200, book.proxyActivity.timeline.history(monitorBackendIdentity(config), proxyHistoryIp(config, proxy),
+        { ...range, account: requestUrl.searchParams.get('account') || '' }));
       return;
     }
 
@@ -1435,6 +1459,7 @@ export function createConsoleApp(options = {}) {
       const proxyCounts = new Map();
       const proxiesById = new Map(normalizeSub2ApiProxyList(proxyPayload).map((proxy) => [proxy.id, proxy]));
       const activityPool = monitorBackendIdentity(config);
+      for (const proxy of proxiesById.values()) book.seeIp(poolKey(config), proxyIpKey(proxy), proxy.created_at || proxy.createdAt);
       if (listing.complete) observePoolBindings(config, observation, listing.accounts, proxiesById);
       const activity = book.proxyActivity.byIp(activityPool);
       publicProxyCatalog = { backend: monitorBackendIdentity(config), proxies: new Map([...proxiesById.values()].map((proxy) => [proxy.id, publicSub2ApiProxy(proxy, config)])) };
@@ -1855,8 +1880,22 @@ export function createConsoleApp(options = {}) {
     if (/^(?:sessions|workspaces)(?:\/|$)/.test(action || "")) assertAccountWebActionsAllowed(job);
     if (req.method === "GET" && action === "proxy-history") {
       const pool = monitorBackendIdentity(sub2ApiSettingsConfig);
-      sendJson(res, 200, { history: book.proxyActivity.byAccount(pool, accountLoginEmails.emails(job.email))
-        .map(item => ({ ...item, ...proxyDiagnostics.exit(pool, item.ipAddress) })) });
+      const history = book.proxyActivity.byAccount(pool, accountLoginEmails.emails(job.email));
+      if (requestUrl.searchParams.has('ip')) {
+        const range = proxyHistoryRange(requestUrl.searchParams);
+        const item = history.find(item => item.ipAddress === requestUrl.searchParams.get('ip'));
+        if (!item) throw httpError(404, '此账号没有该 IP 的历史记录');
+        // Read the saved IP identity, never resolve an old node ID through the
+        // current catalog: deleted/reused IDs must retain their original history.
+        const details = proxyDiagnostics.exit(pool, item.ipAddress) || {};
+        sendJson(res, 200, {
+          ...book.proxyActivity.timeline.history(pool, item.ipAddress, range),
+          proxy: { ...details.nodes?.at(-1), ...item, ...details,
+            ipAddedAt: book.policy(pool, null, item.ipAddress).ipAddedAt },
+        });
+      } else {
+        sendJson(res, 200, { history: history.map(item => ({ ...item, ...proxyDiagnostics.exit(pool, item.ipAddress) })) });
+      }
       return;
     }
     if (req.method === "GET" && action === "logs") {
@@ -6598,7 +6637,7 @@ export function createConsoleApp(options = {}) {
 
   function isSub2ApiProxyExpired(proxy, now = Date.now()) {
     if (["expired", "deleted", "removed", "disabled", "inactive"].includes(String(proxy?.status || "").trim().toLowerCase())) return true;
-    const expiresAt = proxy?.expires_at ? Date.parse(proxy.expires_at) : Number.NaN;
+    const expiresAt = proxyExpiryTime(proxy?.expires_at);
     return Number.isFinite(expiresAt) && expiresAt <= now;
   }
 
@@ -8492,6 +8531,16 @@ export function createConsoleApp(options = {}) {
     return String(proxy.ipAddress || proxy.host || proxy.id).trim().toLowerCase();
   }
 
+  function proxyHistoryRange(search) {
+    const from = search.has('from') ? Date.parse(search.get('from')) : undefined;
+    const to = search.has('to') ? Date.parse(search.get('to')) : undefined;
+    const offset = Number(search.get('offset') || 0);
+    if ((from !== undefined && !Number.isFinite(from)) || (to !== undefined && !Number.isFinite(to)) ||
+        (from !== undefined && (to ?? Date.now()) - from > 90 * 86400000) || from > (to ?? Date.now()) ||
+        !Number.isSafeInteger(offset) || offset < 0) throw httpError(400, '请选择有效日期范围（最多 90 天）');
+    return { from, to, offset };
+  }
+
   function proxyHistoryIp(config, proxy) {
     return confirmedExit(proxyDiagnostics.get(monitorBackendIdentity(config), proxy))?.ip || proxyIpKey(proxy);
   }
@@ -8504,6 +8553,7 @@ export function createConsoleApp(options = {}) {
       const proxy = proxiesById.get(normalizeStoredProxyId(account.proxy_id));
       rows.push({
         id: account.id, email: sub2ApiAccountEmail(account), ip: proxy ? proxyHistoryIp(config, proxy) : null,
+        bindingUnknown: Boolean(normalizeStoredProxyId(account.proxy_id) && !proxy),
         lastUsedAt: account.last_used_at, accountUpdatedAt: account.updated_at, proxyUpdatedAt: proxy?.updated_at,
       });
     }
@@ -8512,10 +8562,11 @@ export function createConsoleApp(options = {}) {
         && pool === monitorBackendIdentity(sub2ApiSettingsConfig)) {
       for (const job of listUniqueJobs()) {
         const proxy = proxiesById.get(normalizeStoredProxyId(job.assignedProxyId));
-        if (job.resultSaved && proxy) localBindings.push({ ip: proxyHistoryIp(config, proxy), email: accountLoginEmails.key(job.email) });
+        if (job.resultSaved && proxy) localBindings.push({ ref: job.id, ip: proxyHistoryIp(config, proxy), email: accountLoginEmails.key(job.email) });
+        else if (job.resultSaved && normalizeStoredProxyId(job.assignedProxyId)) localBindings.push({ bindingUnknown: true });
       }
     }
-    book.proxyActivity.observe(pool, sequence, rows, Date.now(), localBindings);
+    book.proxyActivity.observe(pool, sequence, rows, Date.now(), localBindings, [...proxiesById.values()].map(proxy => proxyHistoryIp(config, proxy)));
     const boundIds = new Set(accounts.filter(account => account.platform === 'openai' && account.type === 'oauth')
       .map(account => normalizeStoredProxyId(account.proxy_id)));
     if (pool === monitorBackendIdentity(sub2ApiSettingsConfig)) {

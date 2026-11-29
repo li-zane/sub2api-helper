@@ -22,7 +22,7 @@ assert.throws(() => normalizeFingerprintSettings({ models: ["a", "a"] }));
 assert.throws(() => normalizeFingerprintOverride({ enabled: "yes" }));
 let time = Date.now(), backend = "fixture", phase = "match", calls = 0, writes = 0, failPut = false;
 let release;
-const account = { id: 1, type: "oauth", status: "active", schedulable: true, group_ids: ["10", "99"] };
+const account = { id: 1, type: "oauth", status: "active", schedulable: true, group_ids: ["10", "99"], fingerprintRoute: { proxyId:7, ipAddress:'192.0.2.7' } };
 const settings = { models: ["gpt-5.5"], intervalMinutes: 5, minProbability: .8, planDefaults: { free: true }, groupPolicies: { default: { 10: "default", 20: "verified" } } };
 const options = {
   filePath: path.join(directory, "state.json"), now: () => time,
@@ -42,6 +42,7 @@ try {
   assert.deepEqual(service.filterGroups("a@example.test", "free", "default", ["10", "20", "99"]), ["10", "99"]);
   let state = await service.run("a@example.test", "free", { manual: true });
   assert.equal(state.result.status, "match"); assert.equal(calls, 3);
+  assert.deepEqual(state.result.proxyResults, [{ ipAddress:'192.0.2.7', accountId:'1', status:'match' }]);
   phase = "mismatch"; state = await service.run("a@example.test", "free", { manual: true });
   assert.equal(state.result.status, "mismatch");
   phase = "unknown"; state = await service.run("a@example.test", "free", { manual: true });

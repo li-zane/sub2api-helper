@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { ProxyTimeline } from './proxy-timeline.mjs';
 
 const stamp = value => typeof value === "string" ? Date.parse(value) : NaN;
 const identity = account => createHash("sha256").update(account).digest("hex");
@@ -29,13 +30,18 @@ export class ProxyActivity {
     this.stats = db.prepare(`SELECT ip,COUNT(*) AS historicalAccountCount,MAX(last_request) AS lastRequest
       FROM proxy_account_history WHERE pool=? GROUP BY ip`);
     this.accountHistory = db.prepare("SELECT ip,last_request FROM proxy_account_history WHERE pool=? AND account=?");
+    this.timeline = new ProxyTimeline(db);
   }
 
   noteBinding(pool, ip, email) {
-    if (pool && ip && email) this.pairs.run(pool, ip, identity(email.toLowerCase()), null);
+    if (pool && ip && email) {
+      const account = identity(email.toLowerCase());
+      this.pairs.run(pool, ip, account, null);
+      this.timeline.remember(pool, account, email);
+    }
   }
 
-  observe(pool, sequence, rows, observedAt, localBindings = []) {
+  observe(pool, sequence, rows, observedAt, localBindings = [], ips = []) {
     if (sequence <= (this.applied.get(pool) || 0)) return;
     const previous = new Map(this.bindings.all(pool).map(row => [row.remote, row]));
     this.db.exec("BEGIN");
@@ -43,6 +49,7 @@ export class ProxyActivity {
       for (const { id, email, ip, lastUsedAt, accountUpdatedAt, proxyUpdatedAt } of rows) {
         const remote = String(id);
         const account = identity(email ? email.toLowerCase() : "remote:" + remote);
+        this.timeline.remember(pool, account, email);
         const old = previous.get(remote);
         previous.delete(remote);
         if (!ip) {
@@ -61,6 +68,7 @@ export class ProxyActivity {
       }
       for (const remote of previous.keys()) this.unbind.run(pool, remote);
       for (const { ip, email } of localBindings) this.noteBinding(pool, ip, email);
+      this.timeline.observe(pool, rows, observedAt, localBindings, ips);
       this.db.exec("COMMIT");
       this.applied.set(pool, sequence);
     } catch (error) {

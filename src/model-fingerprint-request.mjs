@@ -1,4 +1,5 @@
 import { TlsFingerprintTransport } from "./tls-transport.mjs";
+import { isIP } from 'node:net';
 
 const FAILURE_MESSAGES = {
   BANNED: "账号已封禁或永久停用", AUTH: "模型凭据失效或无权限，请刷新授权", QUOTA: "账号额度已用尽或受到请求频率限制",
@@ -82,7 +83,7 @@ export function createFingerprintAccountReader(request) {
     const unwrap = payload => payload?.data || payload;
     const account = unwrap(await request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`));
     if (!account || String(account.id) !== String(id)) throw new Error("账号读取结果不匹配");
-    let credentials = account.credentials || {}, fingerprintProxyUrl = null;
+    let credentials = account.credentials || {}, fingerprintProxyUrl = null, selectedProxy = null;
     if (!account.parent_account_id && !(account.type === "oauth" ? credentials.access_token : credentials.api_key)) {
       const exported = unwrap(await request(config, `/api/v1/admin/accounts/data?ids=${encodeURIComponent(id)}&include_proxies=true`));
       const entries = exported?.accounts || [];
@@ -92,15 +93,23 @@ export function createFingerprintAccountReader(request) {
         if (credentials[key] && selected.credentials?.[key] !== credentials[key]) throw new Error("导出账号身份不匹配");
       }
       credentials = selected.credentials || {};
-      if (account.proxy_id && selected.proxy_key) fingerprintProxyUrl = proxyUrl((exported.proxies || []).find(p => p.proxy_key === selected.proxy_key));
+      if (account.proxy_id && selected.proxy_key) {
+        selectedProxy = (exported.proxies || []).find(p => p.proxy_key === selected.proxy_key);
+        fingerprintProxyUrl = proxyUrl(selectedProxy);
+      }
     }
     if (account.proxy_id && !fingerprintProxyUrl) {
       const exported = unwrap(await request(config, `/api/v1/admin/proxies/data?ids=${encodeURIComponent(account.proxy_id)}`));
       const proxies = exported?.proxies || [];
       if (proxies.length !== 1) throw new Error("单代理导出结果不匹配");
-      fingerprintProxyUrl = proxyUrl(proxies[0]);
+      selectedProxy = proxies[0];
+      fingerprintProxyUrl = proxyUrl(selectedProxy);
     }
-    return { ...account, credentials, fingerprintProxyUrl };
+    const host = fingerprintProxyUrl ? new URL(fingerprintProxyUrl).hostname.replace(/^\[|\]$/g, '') : '';
+    return { ...account, credentials, fingerprintProxyUrl,
+      fingerprintProxyAddress: String(selectedProxy?.ip_address || selectedProxy?.ipAddress || selectedProxy?.exit_ip || selectedProxy?.ip || selectedProxy?.host || host).trim(),
+      fingerprintRoute: !account.parent_account_id && account.proxy_id && isIP(host)
+        ? { proxyId: Number(account.proxy_id), ipAddress: host.toLowerCase() } : null };
   };
 }
 

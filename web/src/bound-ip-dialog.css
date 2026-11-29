@@ -7,14 +7,19 @@ dialog.batch-dialog.bound-ip-dialog {
   width: min(580px, calc(100vw - 24px));
   max-height: calc(100dvh - 24px);
   color: var(--ink);
+  overflow: hidden;
 }
 
+dialog.batch-dialog.bound-ip-dialog[open] { display: flex; flex-direction: column; }
+
 .bound-ip-dialog .dialog-header {
+  flex: none;
   padding-bottom: 12px;
   margin-bottom: 14px;
 }
 
 .bound-ip-dialog .dialog-footer {
+  flex: none;
   margin-top: 14px;
   padding-top: 12px;
 }
@@ -23,6 +28,9 @@ dialog.batch-dialog.bound-ip-dialog {
   display: grid;
   gap: 12px;
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .bound-ip-dialog-body form {
@@ -170,7 +178,7 @@ dialog.batch-dialog.bound-ip-dialog {
 
 .bound-ip-history-list li {
   min-width: 0;
-  padding: 8px 10px;
+  padding: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--surface);
@@ -178,7 +186,7 @@ dialog.batch-dialog.bound-ip-dialog {
   gap: 3px;
 }
 
-.bound-ip-history-list li:has(> .bound-ip-history-heading small) {
+.bound-ip-history-list li.is-current {
   border-color: var(--emerald-line);
   background: linear-gradient(180deg, rgba(236, 253, 245, 0.45) 0%, var(--surface) 100%);
   box-shadow: inset 3px 0 0 var(--emerald);
@@ -223,7 +231,7 @@ dialog.batch-dialog.bound-ip-dialog {
   overflow-wrap: anywhere;
 }
 
-.bound-ip-history-list li > span:not([class]) {
+.bound-ip-history-card > span:not([class]) {
   display: block;
   color: var(--muted);
   font-size: 11.5px;
@@ -231,6 +239,27 @@ dialog.batch-dialog.bound-ip-dialog {
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
+
+.bound-ip-history-card {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.bound-ip-history-card:hover:not(:disabled) { background: var(--accent-soft); }
+.bound-ip-history-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bound-ip-history-detail-link { display: flex; align-items: center; justify-content: flex-end; color: var(--accent-strong); font-size: 12px; }
+.bound-ip-action-note { display: grid; gap: 6px; }
+.bound-ip-dialog .bound-ip-actions { flex-wrap: wrap; }
 
 /* Target Binding Options */
 .bound-ip-options {
@@ -396,6 +425,10 @@ dialog.batch-dialog.bound-ip-dialog {
     flex: 1;
     min-width: 0;
   }
+
+  .bound-ip-dialog .bound-ip-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .bound-ip-dialog .bound-ip-actions button { min-height: 44px; }
+  .bound-ip-dialog .bound-ip-actions .primary-button { grid-column: 1 / -1; }
 }
 
 @media (prefers-reduced-motion: reduce) {

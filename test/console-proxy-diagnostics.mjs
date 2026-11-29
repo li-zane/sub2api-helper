@@ -8,7 +8,7 @@ import { createConsoleApp } from '../src/console-app.mjs';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-diagnostics-http-'));
 const id = '11111111-1111-4111-8111-000000000001', email = 'diagnostic@example.test';
-const nodes = [{ id: 1, name: 'Seattle', protocol: 'http', host: 'fixture.test', port: 8080, status: 'active', ip_address: '198.51.100.1' }];
+const nodes = [{ id: 1, name: 'Seattle', protocol: 'http', host: 'fixture.test', port: 8080, status: 'active', ip_address: '198.51.100.1', created_at:'2026-01-02T03:04:05Z' }];
 const account = { id: 1, platform: 'openai', type: 'oauth', status: 'active', proxy_id: 1, credentials: { email }, extra: { email } };
 const calls = [], writes = [];
 let app, base, headers;
@@ -57,6 +57,14 @@ try {
   await request('/api/sub2api/options', {});
   await wait(async () => (await request('/api/sub2api/options', {})).proxies[0].city === 'Seattle');
   assert.equal(calls.length, 1, 'missing bound-account report is automatically tested once');
+  const options = await request('/api/sub2api/options', {});
+  assert.equal(options.proxies[0].ipAddedAt, '2026-01-02T03:04:05.000Z');
+  const ipHistory = await request('/api/sub2api/proxies/1/history');
+  assert.equal(ipHistory.accounts[0].email, email);
+  assert.equal(ipHistory.accounts[0].current, true);
+  assert(ipHistory.periods.some(p=>p.status==='pending'));
+  assert.equal((await fetch(base + '/api/sub2api/proxies/1/history')).status, 403);
+  assert.equal((await fetch(base + '/api/sub2api/proxies/1/history?from=bad', {headers})).status, 400);
   const history = (await request(`/api/jobs/${id}/proxy-history`)).history;
   assert.equal(history[0].quality.exits[0].city, 'Seattle');
   assert.equal(history[0].nodes[0].name, 'Seattle');
