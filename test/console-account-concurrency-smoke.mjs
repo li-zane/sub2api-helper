@@ -69,5 +69,5 @@ try {
   console.log('PASS: authenticated concurrency API, strict validation, zero, duplicate-row updates, two-way polling/selection, partial failures/retry, PlanType enable gate and settings round-trip');
 } finally {
   if (child && child.exitCode === null) { const exited = new Promise(r => child.once('exit', r)); child.kill('SIGTERM'); await exited; }
-  pool.closeAllConnections(); await new Promise(resolve => pool.close(resolve)); await fs.rm(output, { recursive: true, force: true });
+  pool.closeAllConnections(); await new Promise(resolve => pool.close(resolve)); await fs.rm(output, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
