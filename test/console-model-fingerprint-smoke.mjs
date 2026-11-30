@@ -198,9 +198,10 @@ try {
     console.log('REGEX_PRECHECK_HTTP_PASS validation; nested concurrent patches; fresh conversation; shortcuts advance once; candy/fingerprint fallback; final verdict; detailed transcripts; restart');
   }
   if (process.argv.includes("--degradation-cooldown")) {
-    const cooldown = { enabled: true, longTerm: true, rotating: false, cooldownMinutes: 2 };
+    const cooldown = { enabled: true, longTerm: true, rotating: false, cooldownMinutes: 2, maxCooldownCount: 0 };
     assert.equal((await get('/api/model-fingerprint/settings')).settings.degradationCooldown.enabled, false);
     assert.equal((await post('/api/model-fingerprint/settings', {patch:{degradationCooldown:{cooldownMinutes:0}}})).status,400);
+    assert.equal((await post('/api/model-fingerprint/settings', {patch:{degradationCooldown:{maxCooldownCount:-1}}})).status,400);
     assert.equal((await post('/api/model-fingerprint/settings', {patch:{precheck:{enabled:false},degradationCooldown:cooldown}})).status,200);
     await post(fingerprintRoute,{enabled:false,models:['gpt-5.5'],testSequence:{first:'candy',candy:1,fingerprint:0}});
     const currentJob = async () => (await get('/api/jobs')).jobs.find(j=>j.id===job.id);
@@ -252,9 +253,13 @@ try {
     assert.equal(account.schedulable,false,'passing manual check must not end rest early');
     candyReply='最终答案：22'; await detect();
     assert.equal((await currentJob()).degradationCooldown.coolingUntil,first.coolingUntil,'manual mismatch must not extend existing deadline');
+    assert.equal((await currentJob()).degradationCooldown.cooldownCount,first.cooldownCount,'manual diagnostic must not consume another cooldown');
+    await post('/api/model-fingerprint/settings',{patch:{degradationCooldown:{maxCooldownCount:first.cooldownCount}}});
+    assert.equal((await currentJob()).degradationCooldown.paused,true,'lowered limit must retain active cooldown');
     const sampleCount=samples;
     await stop(); await start();
     assert.equal((await currentJob()).degradationCooldown.coolingUntil,first.coolingUntil,'restart keeps deadline');
+    assert.equal((await currentJob()).degradationCooldown.cooldownCount,first.cooldownCount,'restart keeps cooldown count');
     assert.equal(samples,sampleCount,'restart does not probe resting account');
     assert.deepEqual({credentials:account.credentials,proxy:account.proxy_id},identity,'rest preserves credentials and IP');
     await stop();
@@ -265,21 +270,29 @@ try {
     await start();
     await waitFor(async()=>account.schedulable && !(await currentJob()).degradationCooldown.paused);
     assert.equal(samples,sampleCount,'expiry resumes directly without recheck');
+    const exhausted=await detect();
+    assert.equal(exhausted.modelFingerprint.result.status,'mismatch');
+    assert.equal(account.schedulable,true,'degraded account remains schedulable at limit');
+    assert.equal(exhausted.degradationCooldown.paused,false);
+    assert.equal(exhausted.degradationCooldown.limitReached,true);
+    assert.equal(exhausted.degradationCooldown.cooldownCount,first.cooldownCount);
     await Promise.all([
       post('/api/model-fingerprint/settings',{patch:{degradationCooldown:{longTerm:false}}}),
       post('/api/model-fingerprint/settings',{patch:{degradationCooldown:{rotating:true}}}),
+      post('/api/model-fingerprint/settings',{patch:{degradationCooldown:{maxCooldownCount:first.cooldownCount+1}}}),
     ]);
     const merged=(await get('/api/model-fingerprint/settings')).settings.degradationCooldown;
-    assert.deepEqual(merged,{...cooldown,longTerm:false,rotating:true});
+    assert.deepEqual(merged,{...cooldown,longTerm:false,rotating:true,maxCooldownCount:first.cooldownCount+1});
     await detect(); assert.equal(account.schedulable,true,'long-term switch off');
     await post(`/api/jobs/${job.id}/tags`,{validity:'轮转'});
     await detect(); await waitFor(async()=>!account.schedulable && (await currentJob()).degradationCooldown.paused);
     assert.equal((await currentJob()).degradationCooldown.validity,'轮转');
+    assert.equal((await currentJob()).degradationCooldown.cooldownCount,first.cooldownCount+1,'increased limit permits one more cooldown');
     assert.equal((await post(`/api/sub2api/accounts/${job.id}/schedulable`,{enabled:false})).status,200);
     assert.equal((await currentJob()).degradationCooldown.paused,false,'manual stop releases cooldown ownership');
     await stop(); await start();
     assert.equal(account.schedulable,false,'restart must preserve manual stop');
-    console.log('DEGRADATION_COOLDOWN_HTTP_PASS final candy verdict; uncertain/failed fallback treated as degraded; raw evidence; type switches; settings validation/concurrent patches; durable pause; no relogin or IP change; deadline restart/direct resume; manual stop');
+    console.log('DEGRADATION_COOLDOWN_HTTP_PASS final candy verdict; uncertain/failed fallback treated as degraded; raw evidence; type switches; settings validation/concurrent patches; durable pause; no relogin or IP change; deadline restart/direct resume; manual stop; persisted cooldown limit; mismatch stays schedulable at limit; increased limit');
   }
   if (process.argv.includes("--serve")) {
     await post("/api/sub2api/settings", { config, profiles: [{ id: "default", name: "Free", groupIds: [10, 20] }], planTypeBindings: { free: "default" } });

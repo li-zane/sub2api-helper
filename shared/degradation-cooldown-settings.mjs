@@ -1,4 +1,4 @@
-export const DEFAULT_DEGRADATION_COOLDOWN = Object.freeze({ enabled: false, longTerm: false, rotating: false, cooldownMinutes: 60 });
+export const DEFAULT_DEGRADATION_COOLDOWN = Object.freeze({ enabled: false, longTerm: false, rotating: false, cooldownMinutes: 60, maxCooldownCount: 0 });
 
 export function normalizeDegradationCooldown(value = {}) {
   const invalid = message => Object.assign(new Error(message), { status: 400 });
@@ -11,7 +11,11 @@ export function normalizeDegradationCooldown(value = {}) {
   if (typeof raw === "boolean" || raw === null || String(raw).trim() === "" || !Number.isInteger(minutes) || minutes < 1 || minutes > 43200) {
     throw invalid("降智冷却时长必须为 1–43200 分钟的整数");
   }
-  return { enabled: settings.enabled, longTerm: settings.longTerm, rotating: settings.rotating, cooldownMinutes: minutes };
+  const countRaw = settings.maxCooldownCount, maxCooldownCount = Number(countRaw);
+  if (!["number", "string"].includes(typeof countRaw) || String(countRaw).trim() === "" || !Number.isSafeInteger(maxCooldownCount) || maxCooldownCount < 0) {
+    throw invalid("最大降智冷却次数必须为非负安全整数（0 表示不限次数）");
+  }
+  return { enabled: settings.enabled, longTerm: settings.longTerm, rotating: settings.rotating, cooldownMinutes: minutes, maxCooldownCount };
 }
 
 export function degradationCooldownApplies(settings, validity) {

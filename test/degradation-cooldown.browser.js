@@ -18,22 +18,26 @@ async page => {
     dialog=await open();const section=dialog.getByRole('region',{name:'降智冷却',exact:true});
     check(!await section.getByRole('checkbox',{name:'启用降智冷却',exact:true}).isChecked(),'master must default off');
     check(await section.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).isDisabled(),'disabled master fields active');
+    const max=section.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true});
+    check(await max.isDisabled()&&await max.inputValue()==='0','max must default to unlimited and follow master');
     await section.getByRole('checkbox',{name:'启用降智冷却',exact:true}).check();
     check(!await section.getByRole('checkbox',{name:'长效账号降智后冷却'}).isChecked()&&!await section.getByRole('checkbox',{name:'轮转账号降智后冷却'}).isChecked(),'types must default off');
     await section.getByRole('checkbox',{name:'长效账号降智后冷却'}).check();
     await section.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).fill('90');
+    await max.fill('2');
     await section.scrollIntoViewIfNeeded();await page.screenshot({path:evidence+'/cooldown-desktop.png'});
     await save(dialog);
     const rule=(await api()).degradationCooldown;
-    check(rule.enabled&&rule.longTerm&&!rule.rotating&&rule.cooldownMinutes===90,'rule not persisted');
+    check(rule.enabled&&rule.longTerm&&!rule.rotating&&rule.cooldownMinutes===90&&rule.maxCooldownCount===2,'rule not persisted');
     dialog=await open();check(await dialog.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).inputValue()==='90','reopen lost duration');
+    check(await dialog.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true}).inputValue()==='2','reopen lost maximum');
   });
   await test('nested-edits-preserve-concurrent-duration-and-toggle-types',async()=>{
-    await api({degradationCooldown:{cooldownMinutes:120}});
+    await api({degradationCooldown:{cooldownMinutes:120,maxCooldownCount:3}});
     await dialog.getByRole('checkbox',{name:'长效账号降智后冷却'}).uncheck();
     await dialog.getByRole('checkbox',{name:'轮转账号降智后冷却'}).check();
     await save(dialog);const rule=(await api()).degradationCooldown;
-    check(!rule.longTerm&&rule.rotating&&rule.cooldownMinutes===120,'concurrent duration overwritten');
+    check(!rule.longTerm&&rule.rotating&&rule.cooldownMinutes===120&&rule.maxCooldownCount===3,'concurrent duration/maximum overwritten');
   });
   await test('mobile-layout-cancel-and-master-off-preserve-type-choices',async()=>{
     await page.setViewportSize({width:375,height:812});dialog=await open();
@@ -41,10 +45,28 @@ async page => {
     check(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'horizontal overflow');
     await page.screenshot({path:evidence+'/cooldown-mobile.png'});
     await dialog.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).fill('1');
+    await dialog.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true}).fill('1');
     await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'});
     check((await api()).degradationCooldown.cooldownMinutes===120,'cancel saved duration');
+    check((await api()).degradationCooldown.maxCooldownCount===3,'cancel saved maximum');
     dialog=await open();await dialog.getByRole('checkbox',{name:'启用降智冷却',exact:true}).uncheck();await save(dialog);
-    const rule=(await api()).degradationCooldown;check(!rule.enabled&&rule.rotating&&rule.cooldownMinutes===120,'master changed saved options');
+    const rule=(await api()).degradationCooldown;check(!rule.enabled&&rule.rotating&&rule.cooldownMinutes===120&&rule.maxCooldownCount===3,'master changed saved options');
+  });
+  await test('maximum-validation-and-unlimited-roundtrip',async()=>{
+    await page.setViewportSize({width:1440,height:1000});dialog=await open();
+    await dialog.getByRole('checkbox',{name:'启用降智冷却',exact:true}).check();
+    const max=dialog.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true});
+    for(const value of ['-1','1.5','']){
+      await max.fill(value);
+      await dialog.getByRole('button',{name:'保存降智检测设置',exact:true}).click();
+      check(await dialog.isVisible(),'invalid maximum dismissed dialog');
+      check((await api()).degradationCooldown.maxCooldownCount===3,'invalid maximum changed server value');
+    }
+    await max.fill('0');await save(dialog);
+    check((await api()).degradationCooldown.maxCooldownCount===0,'zero must persist as unlimited');
+    await page.reload();dialog=await open();
+    check(await dialog.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true}).inputValue()==='0','reload lost unlimited');
+    await page.keyboard.press('Escape');
   });
   await test('account-displays-rest-deadline-and-retains-history',async()=>{
     await page.route(/\/api\/jobs(?:\?|$)/,async route=>{
@@ -62,6 +84,19 @@ async page => {
     check(errors.length===0,errors.join('; '));
     check(page.url().startsWith('http://127.0.0.1:')&&(await page.title()).includes('Helper'),'wrong app');
     check(await page.locator('vite-error-overlay').count()===0,'framework overlay');
+  });
+  await test('account-displays-exhausted-cooldown-limit',async()=>{
+    await page.unroute(/\/api\/jobs(?:\?|$)/);
+    await page.route(/\/api\/jobs(?:\?|$)/,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      if(data.jobs)data.jobs=data.jobs.map(job=>job.email==='review-1@example.test'?{...job,sub2apiInPool:true,sub2apiEnabled:true,
+        degradationCooldown:{paused:false,phase:'idle',cooldownCount:2,maxCooldownCount:2,limitReached:true}}:job);
+      await route.fulfill({response,json:data});
+    });
+    await page.reload();
+    const row=page.locator('tr.job-row').filter({has:page.getByRole('checkbox',{name:'选择 review-1@example.test',exact:true})});
+    await row.getByText('降智冷却已达上限（2/2）',{exact:true}).waitFor();
+    check(errors.length===0,errors.join('; '));
   });
   return {passed:results.filter(r=>r.passed).length,total:results.length,results};
 }

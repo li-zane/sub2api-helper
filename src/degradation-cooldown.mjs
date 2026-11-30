@@ -1,6 +1,12 @@
 import { OverloadCooldown } from "./overload-cooldown.mjs";
 import { degradationCooldownApplies } from "../shared/degradation-cooldown-settings.mjs";
 
+function cooldownCount(entry) {
+  if (Number.isSafeInteger(entry?.cooldownCount) && entry.cooldownCount >= 0) return entry.cooldownCount;
+  // Older state retains only the most recent accepted cooldown.
+  return entry?.lastRoundId ? 1 : 0;
+}
+
 // Reuse durable pause ownership, partial-write recovery and deadline scheduling.
 // Detection policy stays separate from overload counters and never logs out.
 export class DegradationCooldown extends OverloadCooldown {
@@ -12,11 +18,23 @@ export class DegradationCooldown extends OverloadCooldown {
     if (sharedLock) this.lock = sharedLock;
   }
 
+  async load() {
+    await super.load();
+    let migrated = false;
+    for (const entry of this.accounts.values()) {
+      const count = cooldownCount(entry);
+      if (entry.cooldownCount !== count) { entry.cooldownCount = count; migrated = true; }
+    }
+    if (migrated) await this.persist();
+  }
+
   snapshot(email) {
     const entry = this.accounts.get(String(email).toLowerCase());
+    const count = cooldownCount(entry), maxCooldownCount = this.getRule().maxCooldownCount ?? 0;
     return { paused: this.isPaused(email), phase: entry?.phase || "idle", coolingUntil: entry?.coolingUntil || null,
       startedAt: entry?.operation?.startedAt || null, cooldownMinutes: entry?.cooldownMinutes || null,
-      validity: entry?.validity || null, lastError: entry?.lastError || null };
+      validity: entry?.validity || null, lastError: entry?.lastError || null, cooldownCount: count, maxCooldownCount,
+      limitReached: maxCooldownCount > 0 && count >= maxCooldownCount };
   }
 
   ownsPoolPause(id, config) {
@@ -33,6 +51,7 @@ export class DegradationCooldown extends OverloadCooldown {
         const previous = this.accounts.get(email);
         const eligible = () => !this.stopped && !this.dispatchPaused() && !this.isBlocked(email) && this.canStart(email)
           && degradationCooldownApplies(this.getRule(), this.getValidity(email))
+          && !this.snapshot(email).limitReached
           && backend === this.backendIdentity(this.getConfig()) && round.backend === backend;
         if (!eligible() || previous?.resumeAccountIds?.length || previous?.lastRoundId === round.id) return;
         const mapping = await this.listAccounts(config);
@@ -45,6 +64,7 @@ export class DegradationCooldown extends OverloadCooldown {
         const until = new Date(this.now() + rule.cooldownMinutes * 60_000).toISOString();
         await this.update(email, { enabled: true, backend, validity, lastRoundId: round.id, phase: "pausing",
           resumeAccountIds: targets, coolingUntil: until, cooldownMinutes: rule.cooldownMinutes, lastError: null,
+          cooldownCount: Math.min(Number.MAX_SAFE_INTEGER, cooldownCount(previous) + 1),
           operation: { id: round.id, startedAt, until, cooldownMinutes: rule.cooldownMinutes, finishedAt: null } });
         await this.pause(email, config, records);
       });

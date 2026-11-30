@@ -130,8 +130,11 @@ function FingerprintDefaultsFields({ value, onChange, disabled = false }) {
         <label className="task-auto-action-option"><input type="checkbox" checked={cooling.longTerm} disabled={disabled || !cooling.enabled} onChange={e => patchCooling({ longTerm: e.target.checked })} /><span>长效账号降智后冷却</span></label>
         <label className="task-auto-action-option"><input type="checkbox" checked={cooling.rotating} disabled={disabled || !cooling.enabled} onChange={e => patchCooling({ rotating: e.target.checked })} /><span>轮转账号降智后冷却</span></label>
       </div>
-      <label className="settings-field"><span>冷却时长（分钟）</span><input aria-label="降智冷却时长（分钟）" type="number" min="1" max="43200" step="1" disabled={disabled || !cooling.enabled} value={cooling.cooldownMinutes} onChange={e => patchCooling({ cooldownMinutes: e.target.value })} /></label>
-      <p className="fingerprint-transcript-note">按账号的“时效”标签区分长效／轮转。到期直接恢复；冷却期间暂停自动探测，可手动检测。</p>
+      <div className="task-two-fields">
+        <label className="settings-field"><span>冷却时长（分钟）</span><input aria-label="降智冷却时长（分钟）" type="number" min="1" max="43200" step="1" disabled={disabled || !cooling.enabled} value={cooling.cooldownMinutes} onChange={e => patchCooling({ cooldownMinutes: e.target.value })} /></label>
+        <label className="settings-field"><span>最大冷却次数（0 为不限）</span><input aria-label="最大降智冷却次数" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" disabled={disabled || !cooling.enabled} value={cooling.maxCooldownCount} onChange={e => patchCooling({ maxCooldownCount: e.target.value })} /></label>
+      </div>
+      <p className="fingerprint-transcript-note">按账号的“时效”标签区分长效／轮转。冷却次数按账号累计，重启保留；达到上限后，即使降智也不再冷却。到期直接恢复；冷却期间暂停自动探测，可手动检测。</p>
     </section>
     <div className="fingerprint-field-group">
       <label className="settings-field">
@@ -912,6 +915,9 @@ export function ModelFingerprintCell({ job, token, onError, enabledPlanTypes }) 
       {job.degradationCooldown.lastError ? "降智冷却 · 等待重试" : job.degradationCooldown.phase === "resuming" ? "降智冷却 · 正在恢复" : `降智冷却至 ${displayDateTime(job.degradationCooldown.coolingUntil)}`}
     </span>}
     {job.degradationCooldown?.lastError && !job.degradationCooldown.paused && <span className="fingerprint-cooldown-note" role="status">降智冷却未启动：{job.degradationCooldown.lastError}</span>}
+    {job.degradationCooldown?.limitReached && !job.degradationCooldown.paused && <span className="fingerprint-cooldown-note" role="status">
+      降智冷却已达上限（{job.degradationCooldown.cooldownCount}/{job.degradationCooldown.maxCooldownCount}）
+    </span>}
     {showHistory && <FingerprintHistoryDialog job={job} token={token} onClose={() => setShowHistory(false)} />}
     {editing && <Dialog title={`${job.email} 降智检测`} closeDisabled={busy} onClose={() => setEditing(false)}><form className="fingerprint-form" onSubmit={e => {
       e.preventDefault();
