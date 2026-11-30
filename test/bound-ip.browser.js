@@ -11,13 +11,17 @@ async page => {
     { id: 1, name: "Current node", protocol: "http", ipAddress: "203.0.113.7", accountCount: 3 },
     { id: 2, name: "Sibling node", protocol: "socks5", ipAddress: "203.0.113.7", accountCount: 3 },
     { id: 3, name: "Target node", protocol: "https", ipAddress: "203.0.113.8", accountCount: 1 },
-  ];
+  ].map(node => ({ ...node, status: 'active', availableForBinding: true,
+    ipAddedAt: '2026-01-02T03:04:05Z', historicalAccountCount: node.id === 3 ? 0 : 6,
+    expiresAt: '2030-01-02T03:04:05Z',
+    iproyal: { status: 'matched', gb_balance: 125.5, stale: false } }));
   let bound = 1, rejected = false, failList = false, failHistory = false, emptyHistory = false;
   let hasSession = true, restricted = false, failDetails = false, releaseBinding = null, holdBinding = false;
   const history = [
     { ipAddress: "203.0.113.7", lastRequestAt: "2026-11-26T08:00:00.000Z", nodes: [{ id: 1, name: 'Seattle old node', protocol: 'http', host: 'old.example.test', port: 8080 }],
       quality: { status: 'ok', stable: true, checkedAt: '2026-11-26T07:00:00Z', exits: [{ city: 'Seattle', country: 'United States', riskScore: 5 }] } },
-    { ipAddress: "203.0.113.4", lastRequestAt: "2026-11-25T08:00:00.000Z" },
+    { ipAddress: "203.0.113.4", lastRequestAt: "2026-11-25T08:00:00.000Z",
+      historicalAccountCount: 2, ipAddedAt: '2025-12-01T00:00:00Z' },
     { ipAddress: "2001:db8:1234:5678:abcd:ef01:2345:6789", lastRequestAt: null },
   ];
   const decorate = job => ({
@@ -37,7 +41,7 @@ async page => {
   await page.route("**/api/account-proxy-settings", route => route.fulfill({ json: { settings: { mode: "sub2api", proxyUrl: "" } } }));
   await page.route("**/api/sub2api/options", route => failList
     ? route.fulfill({ status: 502, json: { error: "代理列表暂时不可用" } })
-    : route.fulfill({ json: { proxies: nodes, groups: [], directAccountCount: 2 } }));
+    : route.fulfill({ json: { proxies: nodes.filter(node => route.request().postDataJSON().includeInactiveProxies || node.status === 'active'), groups: [], directAccountCount: 2 } }));
   await page.route(/\/api\/jobs\/[^/]+\/proxy-history(?:\?|$)/, route => {
     check(Boolean(route.request().headers()["x-console-token"]), "history missing authentication");
     check(route.request().url().includes(activeJob.id), "history requested the wrong account");
@@ -85,6 +89,59 @@ async page => {
   const entry = page.getByRole("button", { name: `切换 ${email} 的绑定 IP`, exact: true });
   const dialog = page.getByRole("dialog", { name: "切换绑定 IP", exact: true });
   const historySection = dialog.getByRole("region", { name: "历史使用的 IP" });
+  await test('history-and-options-show-metadata-and-all-allocation-states', async () => {
+    const originals = structuredClone(nodes);
+    const extra = [
+      { id: 10, name: 'Exhausted', iproyal: { status: 'matched', gb_balance: 0, balanceAllocationPaused: true, autoAllocationPaused: true, stale: true } },
+      { id: 11, name: 'Expired', status: 'expired' },
+      { id: 12, name: 'Reuse cooldown', reuseCooldown: { paused: true } },
+      { id: 13, name: 'Usage cooldown', iproyal: { usageCooldownPaused: true, autoAllocationPaused: true } },
+      { id: 14, name: 'Manual pause', allocationPaused: true },
+      { id: 15, name: 'Disabled', status: 'inactive' },
+      { id: 16, name: 'Unknown metadata', status: 'unknown', ipAddedAt: null, historicalAccountCount: null, iproyal: null },
+      { id: 17, name: 'Supplier expired', iproyal: { status: 'matched', expiresAt: '2020-01-01T00:00:00Z' } },
+    ];
+    try {
+      nodes.push(...extra.map(patch => ({ ...originals[0], ipAddress: `192.0.2.${patch.id}`, availableForBinding: false, ...patch })));
+      await entry.click();
+      const current = historySection.getByRole('button', { name: '查看历史 IP 203.0.113.7 的详情', exact: true });
+      const fact = (card, label) => card.locator('.bound-ip-facts > span').filter({ has: page.getByText(label, { exact: true }) }).locator('strong');
+      await current.getByText('可分配', { exact: true }).waitFor();
+      check(await fact(current, '添加时间').innerText() === '2026/01/02 11:04:05', 'history addition time');
+      check(await fact(current, '剩余流量').innerText() === '125.50 GB（订单共享）', 'shared order balance missing');
+      check(await fact(current, '历史绑定账号').innerText() === '6 个', 'global history count missing');
+      const options = dialog.locator('.bound-ip-options');
+      const targetCard = options.locator('.bound-ip-node').filter({ has: page.getByRole('radio', { name: /Target node/ }) });
+      check(await fact(targetCard, '历史绑定账号').innerText() === '0 个', 'known zero count hidden');
+      check(await fact(targetCard, '剩余流量').innerText() === '125.50 GB（订单共享）', 'option balance missing');
+      for (const [name, state] of [['Exhausted','用量耗尽'],['Expired','已过期'],['Reuse cooldown','分配冷却中'],['Usage cooldown','分配冷却中'],['Manual pause','手动暂停分配'],['Disabled','已停用'],['Unknown metadata','状态待确认'],['Supplier expired','已过期']]) {
+        const card = options.locator('.bound-ip-node').filter({ has: page.getByRole('radio', { name: new RegExp(name) }) });
+        check(await card.getByText(state, { exact: true }).count() === 1, 'missing state: ' + name);
+        check(await card.getByRole('radio').isDisabled(), 'blocked proxy selectable: ' + name);
+      }
+      const exhausted = options.locator('.bound-ip-node').filter({ hasText: 'Exhausted' });
+      check(await fact(exhausted, '剩余流量').innerText() === '0.00 GB（订单共享） · 待刷新', 'zero/stale balance');
+      const deleted = historySection.getByRole('button', { name: '查看历史 IP 203.0.113.4 的详情', exact: true });
+      check(await deleted.getByText('已不在代理列表', { exact: true }).count() === 1, 'deleted state');
+      check(await fact(deleted, '添加时间').innerText() === '2025/12/01 08:00:00', 'saved date lost');
+      check(await fact(deleted, '历史绑定账号').innerText() === '2 个', 'saved count lost');
+      const search = dialog.getByRole('searchbox', { name: '搜索可绑定代理' });
+      await search.fill('Exhausted');
+      check(await options.locator('.bound-ip-node').count() === 1, 'option search broken');
+      await current.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: evidence + '/metadata-desktop.png' });
+      await page.setViewportSize({ width: 375, height: 812 });
+      await exhausted.scrollIntoViewIfNeeded();
+      check(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'metadata horizontal overflow');
+      check(await exhausted.locator('.bound-ip-facts strong').evaluateAll(els => els.every(el => el.scrollWidth <= el.clientWidth + 1)), 'metadata value clipped');
+      await page.screenshot({ path: evidence + '/metadata-mobile.png' });
+      check(submissions.length === 0, 'metadata sent binding request');
+    } finally {
+      if (await dialog.isVisible()) await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      nodes.splice(0, nodes.length, ...originals);
+      await page.setViewportSize({ width: 1440, height: 1000 });
+    }
+  });
   await test("shows-aggregated-counts-and-cancels-without-changing-binding", async () => {
     await entry.click();
     await dialog.getByText("已绑定 3 个账号").waitFor();
@@ -245,6 +302,9 @@ async page => {
     await entry.click();
     await dialog.getByRole("alert").getByText("代理列表暂时不可用").waitFor();
     await historySection.getByText("203.0.113.4", { exact: true }).waitFor();
+    const saved = historySection.getByRole('button', { name: '查看历史 IP 203.0.113.4 的详情', exact: true });
+    check(await saved.getByText('状态待确认', { exact: true }).count() === 1, 'offline catalog incorrectly marked proxy deleted');
+    check(await saved.getByText('2025/12/01 08:00:00', { exact: true }).count() === 1, 'offline history lost saved addition date');
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     failList = false;
@@ -280,7 +340,7 @@ async page => {
     await entry.click();
     await historySection.getByText("共 29 个").waitFor();
     const list = historySection.getByRole("list");
-    check(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 150), "long history did not get its own scroll area");
+    check(await list.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 260), "long history did not get its own scroll area");
     await historySection.getByText("192.0.2.25", { exact: true }).scrollIntoViewIfNeeded();
     check(await historySection.getByText("192.0.2.25", { exact: true }).isVisible(), "oldest entry inaccessible");
     for (const button of await dialog.locator('.bound-ip-actions button').all()) {

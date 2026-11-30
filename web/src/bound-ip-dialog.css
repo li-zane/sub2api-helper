@@ -170,7 +170,7 @@ dialog.batch-dialog.bound-ip-dialog[open] { display: flex; flex-direction: colum
   list-style: none;
   margin: 0;
   padding: 0 2px 0 0;
-  max-height: 150px;
+  max-height: min(36dvh, 300px);
   overflow-y: auto;
   display: grid;
   gap: 6px;
@@ -260,6 +260,34 @@ dialog.batch-dialog.bound-ip-dialog[open] { display: flex; flex-direction: colum
 .bound-ip-history-detail-link { display: flex; align-items: center; justify-content: flex-end; color: var(--accent-strong); font-size: 12px; }
 .bound-ip-action-note { display: grid; gap: 6px; }
 .bound-ip-dialog .bound-ip-actions { flex-wrap: wrap; }
+
+.bound-ip-node, .bound-ip-summary { display: grid; gap: 8px; min-width: 0; }
+.bound-ip-summary { margin: 3px 0; }
+.bound-ip-statuses { display: flex; flex-wrap: wrap; gap: 5px; }
+.bound-ip-state {
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.bound-ip-state.is-available { color: var(--emerald-strong); background: var(--emerald-soft); }
+.bound-ip-state.is-warning { color: #92400e; background: #fef3c7; }
+.bound-ip-state.is-danger { color: var(--danger-strong); background: var(--danger-soft); }
+.bound-ip-state.is-muted { color: var(--ink-2); background: var(--surface-muted); }
+.bound-ip-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.bound-ip-facts > span { display: grid; gap: 3px; min-width: 0; }
+.bound-ip-facts > span > span { color: var(--muted); font-size: 11px; }
+.bound-ip-facts > span > strong {
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.bound-ip-history-card { gap: 6px; }
 
 /* Target Binding Options */
 .bound-ip-options {
@@ -399,7 +427,7 @@ dialog.batch-dialog.bound-ip-dialog[open] { display: flex; flex-direction: colum
   }
 
   .bound-ip-history-list {
-    max-height: 136px;
+    max-height: min(34dvh, 260px);
   }
 
   .bound-ip-options {
@@ -412,7 +440,7 @@ dialog.batch-dialog.bound-ip-dialog[open] { display: flex; flex-direction: colum
   }
 
   .bound-ip-option {
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .bound-ip-dialog .dialog-footer {

@@ -332,7 +332,7 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
     const result = await fetch(historyRoute, { headers });
     assert.equal(result.status, 200);
     const { history } = await result.json();
-    assert(history.every(item => Object.keys(item).every(key => ['ipAddress', 'lastRequestAt', 'nodes', 'quality'].includes(key))), 'history exposes only public proxy details');
+    assert(history.every(item => Object.keys(item).every(key => ['ipAddress', 'lastRequestAt', 'nodes', 'quality', 'ipAddedAt', 'historicalAccountCount', 'iproyal'].includes(key))), 'history exposes only public proxy details');
     assert(!JSON.stringify(history).includes('secret-'), 'history omits proxy credentials');
     assert.equal(history.length, new Set(history.map(item => item.ipAddress)).size, "history deduplicates shared exits");
     return history;

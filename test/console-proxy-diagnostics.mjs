@@ -68,6 +68,11 @@ try {
   const history = (await request(`/api/jobs/${id}/proxy-history`)).history;
   assert.equal(history[0].quality.exits[0].city, 'Seattle');
   assert.equal(history[0].nodes[0].name, 'Seattle');
+  assert.equal(history[0].ipAddedAt, options.proxies[0].ipAddedAt, 'account history uses the same saved addition date as inventory');
+  assert.equal(history[0].historicalAccountCount, 1, 'local and pool records of the same account count once');
+  const accountDetails = await request(`/api/jobs/${id}/proxy-history?ip=198.51.100.1`);
+  assert.equal(accountDetails.proxy.ipAddedAt, history[0].ipAddedAt, 'details use the same policy namespace as inventory');
+  assert.equal(accountDetails.proxy.historicalAccountCount, 1);
   const created = await request('/api/sub2api/proxies', { requestId: 'diagnostic-import-0001', proxies: [{ name: 'Imported', protocol: 'http', host: 'imported.test', port: 8080 }] });
   assert.equal(created.created, 1);
   await wait(async () => (await request('/api/sub2api/options', {})).proxies[1]?.quality?.status === 'ok');

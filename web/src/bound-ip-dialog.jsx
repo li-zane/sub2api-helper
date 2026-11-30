@@ -4,12 +4,47 @@ import { AccessibleDialog } from "./accessible-dialog.jsx";
 import { displayDateTime } from "./display-time.mjs";
 import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { proxyMatches } from './proxy-search.mjs';
+import { proxyAllocatable, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
 import { deferredDialog } from './deferred-dialog.jsx';
 import "./bound-ip-dialog.css";
 
 const ProxyHistoryDialog = deferredDialog('IP 详情', () => import('./proxy-history-dialog.jsx').then(m => m.ProxyHistoryDialog));
 
+function BoundIpSummary({ node, catalogState = 'loaded' }) {
+  const states = [];
+  if (catalogState !== 'loaded') {
+    states.push([catalogState === 'missing' ? '已不在代理列表' : '状态待确认', 'muted']);
+  } else {
+    if (proxyAllocatable(node)) states.push(['可分配', 'available']);
+    if (proxyMatchesAllocationFilter(node, 'exhausted')) states.push(['用量耗尽', 'warning']);
+    if (proxyMatchesAllocationFilter(node, 'expired')) states.push(['已过期', 'danger']);
+    if (proxyMatchesAllocationFilter(node, 'cooldown')) states.push(['分配冷却中', 'warning']);
+    if (node.allocationPaused) states.push(['手动暂停分配', 'muted']);
+    if (['inactive', 'disabled'].includes(node.status)) states.push(['已停用', 'muted']);
+    if (!states.length) states.push([node.status === 'active' ? '暂不可分配' : '状态待确认', 'muted']);
+  }
+  const balance = node.iproyal?.status === 'matched' ? node.iproyal.gb_balance : null;
+  const expiry = [node.expiresAt, node.iproyal?.expiresAt].map(Date.parse).filter(Number.isFinite);
+  const date = value => Number.isFinite(Date.parse(value)) ? displayDateTime(value) : '未记录';
+  return <span className="bound-ip-summary">
+    <span className="bound-ip-statuses" aria-label="IP 分配状态">
+      {states.map(([label, tone]) => <span key={label} className={`bound-ip-state is-${tone}`}>{label}</span>)}
+    </span>
+    <span className="bound-ip-facts">
+      <span><span>添加时间</span><strong>{date(node.ipAddedAt)}</strong></span>
+      <span title="同一 IPRoyal 订单的 IP 共用剩余流量额度；这里显示最近一次巡检结果">
+        <span>剩余流量</span><strong>{Number.isFinite(balance) ? `${balance.toFixed(2)} GB（订单共享）` : '未获取'}{Number.isFinite(balance) && node.iproyal?.stale ? ' · 待刷新' : ''}</strong>
+      </span>
+      <span title="该 IP 已记录的去重绑定账号总数，包含当前绑定">
+        <span>历史绑定账号</span><strong>{Number.isFinite(node.historicalAccountCount) ? `${node.historicalAccountCount} 个` : '未记录'}</strong>
+      </span>
+      <span><span>到期时间</span><strong>{expiry.length ? displayDateTime(new Date(Math.min(...expiry)).toISOString()) : '未记录'}</strong></span>
+    </span>
+  </span>;
+}
+
 export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClose, onStarted }) {
+  useDisplayTimeZone();
   const titleId = useId();
   const formId = useId();
   const [options, setOptions] = useState(null);
@@ -72,7 +107,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
     </div>
     <div className="bound-ip-dialog-body">
       <p className="bound-ip-account">{job.email}</p>
-      <BoundIpHistory key={job.id} job={job} request={request} optionsLoaded={Boolean(options)} disabled={Boolean(busy)} />
+      <BoundIpHistory key={job.id} job={job} request={request} options={options} disabled={Boolean(busy)} />
       {unavailable && <p className="bound-ip-notice" role="status">{unavailable}</p>}
       {readError ? <div role="alert" className="bound-ip-notice">
         <span>{readError}</span>
@@ -89,12 +124,15 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
               <strong>{group.ipAddress}</strong><span>已绑定 {group.accountCount} 个账号</span>
             </div>
             <span className="bound-ip-location">{[...new Set(group.nodes.map(node => node.city).filter(Boolean))].join(' / ') || '城市待检测'}</span>
-            {group.nodes.map(node => <label className="bound-ip-option" key={node.id}>
-              <input type="radio" name={formId} value={node.id} disabled={isCurrent(Number(node.id)) || node.availableForBinding === false}
+            {group.nodes.map(node => <div className="bound-ip-node" key={node.id}>
+            <label className="bound-ip-option">
+              <input type="radio" name={formId} value={node.id} disabled={isCurrent(Number(node.id)) || !proxyAllocatable(node)}
                 checked={target === Number(node.id)} onChange={() => setTarget(Number(node.id))} />
               <span>{node.name} · {String(node.protocol).toUpperCase()}</span>
               {currentIds.has(Number(node.id)) && <small>当前绑定</small>}
-            </label>)}
+            </label>
+            <BoundIpSummary node={node} />
+            </div>)}
           </div>)}
           <div className="bound-ip-option-group">
             <div className="bound-ip-option-heading">
@@ -129,7 +167,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   </AccessibleDialog>;
 }
 
-function BoundIpHistory({ job, request, optionsLoaded, disabled }) {
+function BoundIpHistory({ job, request, options, disabled }) {
   useDisplayTimeZone();
   const titleId = useId();
   const [history, setHistory] = useState(null);
@@ -137,6 +175,7 @@ function BoundIpHistory({ job, request, optionsLoaded, disabled }) {
   const [reload, setReload] = useState(0);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(null);
+  const optionsLoaded = Boolean(options);
   useEffect(() => {
     const controller = new AbortController();
     setError("");
@@ -151,6 +190,13 @@ function BoundIpHistory({ job, request, optionsLoaded, disabled }) {
   }, [job.id, request, optionsLoaded, reload]);
   const currentIps = new Set((job.boundProxies || []).map(proxy => proxy.ipAddress).filter(Boolean));
   const visible = history?.filter(item => proxyMatches(item, query));
+  // Match the recorded IP, never a historical node ID that may have been reused.
+  const currentByIp = new Map();
+  for (const group of options?.groups || []) for (const node of group.nodes) {
+    for (const ip of [node.ipAddress, node.detectedIpAddress].filter(Boolean)) {
+      if (!currentByIp.has(ip)) currentByIp.set(ip, node);
+    }
+  }
   return <section className="bound-ip-history" aria-labelledby={titleId}>
     <div className="bound-ip-history-heading">
       <h3 id={titleId}>历史使用的 IP</h3>
@@ -176,6 +222,8 @@ function BoundIpHistory({ job, request, optionsLoaded, disabled }) {
         </span>
         <span className="bound-ip-history-names">{item.nodes?.map(node => `${node.name} · #${node.id}`).join(' / ')}</span>
         <span className="bound-ip-location">{[...new Set([item.quality?.exits?.[0]?.country, item.quality?.exits?.[0]?.region, item.quality?.exits?.[0]?.city].filter(Boolean))].join(' · ') || '暂无城市记录'}</span>
+        <BoundIpSummary node={{ ...item, ...currentByIp.get(item.ipAddress) }}
+          catalogState={currentByIp.has(item.ipAddress) ? 'loaded' : optionsLoaded ? 'missing' : 'unknown'} />
         {item.quality && <span>风险分 {item.quality.exits?.[0]?.riskScore ?? '未知'} · 检测 {displayDateTime(item.quality.checkedAt)}</span>}
         <span>{item.lastRequestAt ? `上次使用：${displayDateTime(item.lastRequestAt)}` : "暂无请求时间记录"}</span>
         <span className="bound-ip-history-detail-link">查看详情<ChevronRight size={13} aria-hidden="true" /></span>

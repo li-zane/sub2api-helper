@@ -231,7 +231,7 @@ function App() {
   const [boundIpJob, setBoundIpJob] = useState(null);
   const proxyDialogRequest = useCallback((url, options) => apiFetch(token, url, options), [token]);
   const loadBoundIpOptions = useCallback(async signal => {
-    const data = await proxyDialogRequest("/api/sub2api/options", { method: "POST", body: "{}", signal });
+    const data = await proxyDialogRequest("/api/sub2api/options", { method: "POST", body: JSON.stringify({ includeInactiveProxies: true }), signal });
     return { groups: proxyDistributionByIp(data.proxies || []), directCount: data.directAccountCount };
   }, [proxyDialogRequest]);
   const [planTypeMapping, setPlanTypeMapping] = useState(readPlanTypeMapping);

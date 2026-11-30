@@ -43,6 +43,11 @@ const source = async () => ({
 });
 await fs.mkdir(path.join(root, 'web', 'dist'), { recursive: true });
 await fs.writeFile(path.join(root, 'web', 'dist', 'index.html'), '<title>fixture</title>');
+const localId = '11111111-1111-4111-8111-000000000017';
+await fs.mkdir(path.join(root, localId));
+await fs.writeFile(path.join(root, localId, 'job-meta.json'), JSON.stringify({ version: 1,
+  email: boundAccount.credentials.email, status: 'failed', assigned_proxy_id: node.id,
+  proxy_url: 'http://203.0.113.17:8080/', bound_ip: node.host, created_at: node.created_at }));
 const app = createConsoleApp({ production: true, port: 0, webRoot: path.join(root, 'web'), outputRoot: root, iproyalSource: source });
 try {
   const { urls: [base] } = await app.start();
@@ -71,6 +76,12 @@ try {
   const observed = (await listing()).proxies[0];
   assert.equal(observed.historicalAccountCount, 1);
   assert.equal(observed.lastRequestAt, boundAccount.last_used_at);
+  const accountHistory = () => api(`/api/jobs/${localId}/proxy-history`);
+  const savedIp = (await accountHistory()).history.find(item => item.ipAddress === node.host);
+  assert.equal(savedIp.iproyal.gb_balance, 0, 'history preserves a known zero shared balance');
+  assert.equal(savedIp.iproyal.expiresAt, observed.iproyal.expiresAt);
+  assert.equal(savedIp.ipAddedAt, observed.ipAddedAt);
+  assert.equal(savedIp.historicalAccountCount, 1, 'pool and local account bindings are deduplicated');
   assert.equal((await listing()).proxies[0].name, '8123-1');
   assert.equal((await listing()).proxies[0].availableForBinding, true);
   await api(policy, 'PUT', { allocationPaused: true, ipCostCny: 1 });
@@ -94,6 +105,7 @@ try {
   assert(writes.every(patch => ['name', 'expires_at'].includes(Object.keys(patch).join())), 'inspection must not disable nodes');
   balance = 31; await api(route, 'POST'); await settled();
   assert.equal((await listing()).proxies[0].availableForBinding, true);
+  assert.equal((await accountHistory()).history.find(item => item.ipAddress === node.host).iproyal.gb_balance, 31, 'history reads the latest cached patrol balance');
   await api(policy, 'PUT', { allocationPaused: true });
   await api(route, 'PUT', { autoPause: false }); await settled();
   assert.equal((await listing()).proxies[0].availableForBinding, false, 'disabling auto pause preserves manual choice');

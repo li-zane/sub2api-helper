@@ -1907,7 +1907,13 @@ export function createConsoleApp(options = {}) {
     if (/^(?:sessions|workspaces)(?:\/|$)/.test(action || "")) assertAccountWebActionsAllowed(job);
     if (req.method === "GET" && action === "proxy-history") {
       const pool = monitorBackendIdentity(sub2ApiSettingsConfig);
-      const history = book.proxyActivity.byAccount(pool, accountLoginEmails.emails(job.email));
+      const activity = book.proxyActivity.byIp(pool);
+      const history = book.proxyActivity.byAccount(pool, accountLoginEmails.emails(job.email)).map(item => ({
+        ...item,
+        ipAddedAt: book.policy(poolKey(sub2ApiSettingsConfig), null, item.ipAddress).ipAddedAt,
+        historicalAccountCount: activity.get(item.ipAddress)?.historicalAccountCount ?? null,
+        iproyal: iproyal.lookup(pool, item.ipAddress) ?? undefined,
+      }));
       if (requestUrl.searchParams.has('ip')) {
         const range = proxyHistoryRange(requestUrl.searchParams);
         const item = history.find(item => item.ipAddress === requestUrl.searchParams.get('ip'));
@@ -1917,8 +1923,7 @@ export function createConsoleApp(options = {}) {
         const details = proxyDiagnostics.exit(pool, item.ipAddress) || {};
         sendJson(res, 200, {
           ...book.proxyActivity.timeline.history(pool, item.ipAddress, range),
-          proxy: { ...details.nodes?.at(-1), ...item, ...details,
-            ipAddedAt: book.policy(pool, null, item.ipAddress).ipAddedAt },
+          proxy: { ...details.nodes?.at(-1), ...item, ...details },
         });
       } else {
         sendJson(res, 200, { history: history.map(item => ({ ...item, ...proxyDiagnostics.exit(pool, item.ipAddress) })) });
