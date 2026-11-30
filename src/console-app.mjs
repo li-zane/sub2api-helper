@@ -466,7 +466,7 @@ export function createConsoleApp(options = {}) {
       await loadSub2ApiAccountStatus();
       return listUniqueJobs();
     },
-    isBusy: job => inspectionPaused(job.email) || degradationCooldown.isPaused(job.email) || shuttingDown || !canLoginWeb(job, { maintenance: true }) || job.status === "canceled" || Boolean(job.webSessionMaintenancePause),
+    isBusy: job => inspectionPaused(job.email) || overloadCooldown.isPaused(job.email) || degradationCooldown.isPaused(job.email) || shuttingDown || !canLoginWeb(job, { maintenance: true }) || job.status === "canceled" || Boolean(job.webSessionMaintenancePause),
     hasSession: async job => {
       try { await fs.access(webSessionPathForJob(job)); return true; }
       catch (error) { return error.code !== "ENOENT"; } // Permissions/I/O errors must reach the probe, not trigger a login.
@@ -511,7 +511,7 @@ export function createConsoleApp(options = {}) {
     },
     lock: (job, fn) => withEmailJobLock(job.email, fn),
     repair: async (job, { reason }) => {
-      if (dispatchPaused() || inspectionPaused(job.email) || degradationCooldown.isPaused(job.email)) return false;
+      if (dispatchPaused() || inspectionPaused(job.email) || overloadCooldown.isPaused(job.email) || degradationCooldown.isPaused(job.email)) return false;
       const webOnly = !job.resultSaved || webSessionNeedsLogin(reason);
       if (!webOnly && sessionResetAutomationPaused(job.email)) return false;
       if (automaticLoginBlocked(job, webOnly ? "web" : "oauth")) return false;

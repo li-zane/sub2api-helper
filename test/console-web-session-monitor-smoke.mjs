@@ -21,6 +21,8 @@ const stableOAuth = process.argv.includes("--stable-oauth") || deactivatedToken;
 const authRecovery = process.argv.includes("--pool-auth-error");
 const manualDisabled = process.argv.includes("--manual-disabled");
 const cooling = process.argv.includes("--cooling");
+const degradationCooling = process.argv.includes("--degradation-cooling");
+const cooldownFile = path.join(output, degradationCooling ? 'degradation-cooldown.json' : 'overload-cooldown.json');
 const retrySync = process.argv.includes("--sync-failure");
 const samePlanSpace = process.argv.includes("--same-plan-space");
 const scenario = process.argv.includes("--web-only") ? "web-only" : process.argv.includes("--binding-drift") ? "binding" : process.argv.includes("--workspace-lost") || (failedRefresh && !pendingOAuth) ? "workspace" : "expired";
@@ -127,6 +129,7 @@ try {
   await writeAccountWebSession(webFile, { email, identity, cookies: jar.toJSON(), web: { workspaceId: scenario === "binding" || deactivatedToken ? "personal" : "old" }, accessToken: null });
   if (stableOAuth || samePlanSpace || pendingOAuth) { remoteAccount.proxy_id = 0; remoteAccount.credentials.chatgpt_account_id = samePlanSpace ? "old-personal" : "personal"; }
   if (authRecovery) { remoteAccount.status = "error"; remoteAccount.schedulable = false; remoteAccount.error_message = "Token revoked (401)"; }
+  if (cooling || degradationCooling) remoteAccount.schedulable = false;
   if (!webOnly) await fs.writeFile(resultFile, JSON.stringify({ type: "sub2api-data", accounts: [remoteAccount] }));
   const originalOAuth = !webOnly && await fs.readFile(resultFile, "utf8");
   await fs.writeFile(path.join(dir, "job-meta.json"), JSON.stringify({ version: 1, email, status: webOnly || failedRefresh ? "failed" : "completed", result_saved: !webOnly, plan_type: initialPlan, assigned_proxy_id: stableOAuth || samePlanSpace || pendingOAuth ? null : 1, authorization_proxy_selected: true, bound_ip: stableOAuth || samePlanSpace || pendingOAuth ? null : "198.51.100.1", created_at: "2026-11-01T00:00:00Z",
@@ -140,7 +143,7 @@ try {
   }
   await fs.writeFile(path.join(output, "task-settings.json"), JSON.stringify({ maxActiveJobs: 1, accountProxyMode: "plan", codexAuthMode: "local", accountProxyCooldownMinutes: 60 }));
   await fs.writeFile(path.join(output, "sub2api-settings.json"), JSON.stringify({ version: 2, config: { baseUrl: poolUrl, adminApiKey: "fixture" }, profiles: [{ id: "default", name: "Paid", proxyId: "1" }, { id: "free", name: "Free", proxyId: "direct" }], planTypeBindings: { business: "default", free: "free" }, activeProfileId: "default" }));
-  if (cooling) await fs.writeFile(path.join(output, "overload-cooldown.json"), JSON.stringify({ version: 1, accounts: { [email]: {
+  if (cooling || degradationCooling) await fs.writeFile(cooldownFile, JSON.stringify({ version: 1, accounts: { [email]: {
     enabled: true, backend: crypto.createHash("sha256").update(poolUrl + "\0fixture").digest("hex").slice(0, 24),
     phase: "cooling", resumeAccountIds: ["10"], coolingUntil: new Date(Date.now() + 3600_000).toISOString(),
   } } }));
@@ -180,7 +183,36 @@ process.disconnect();
   assert.equal(state.body.settings.enabled, false);
   assert.equal((await api("/api/task-settings", { webSessionMonitor: { enabled: true, intervalMinutes: 0 } })).status, 400);
   assert.equal((await api("/api/web-session-monitor/check", {})).status, 409);
-  if (sharedSlots) {
+  if (cooling || degradationCooling) {
+    // Both the periodic scanner and its "check now" endpoint must honor a
+    // persisted cooldown. Skipping keeps the account due for its next scan.
+    authStatus = 503;
+    await api('/api/task-settings', { webSessionMonitor: { enabled: true, autoRelogin: true, intervalMinutes: 15, retryMinutes: 60 } });
+    for (let round = 0; round < 2; round++) {
+      await api('/api/web-session-monitor/check', {});
+      assert.equal(requests.length, 0, 'cooldown must pause automatic Web probes');
+      assert.equal((await api('/api/web-session-monitor')).body.accounts[email], undefined, 'skipped checks must remain due');
+      assert.equal(await fs.stat(traceFile).then(() => true, () => false), false, 'cooldown must not start automatic login');
+      assert.equal(remoteAccount.schedulable, false, 'Web monitoring must preserve the pool pause');
+      if (round === 0) { await stop(); await start(); }
+    }
+    // Advance the persisted deadline on an isolated fixture, then let the real
+    // cooldown worker release its pause; no wall-clock cooldown wait is needed.
+    await stop();
+    const savedCooldown = JSON.parse(await fs.readFile(cooldownFile, 'utf8'));
+    savedCooldown.accounts[email].coolingUntil = new Date(Date.now() - 1000).toISOString();
+    await fs.writeFile(cooldownFile, JSON.stringify(savedCooldown));
+    await start();
+    await wait(async () => remoteAccount.schedulable === true);
+    await wait(async () => {
+      await api('/api/web-session-monitor/check', {});
+      return (await api('/api/web-session-monitor')).body.accounts[email]?.status === 'check_failed';
+    });
+    assert(requests.some(request => request.path === '/api/auth/session'), 'Web checks resume after cooldown');
+    assert.equal(await fs.stat(traceFile).then(() => true, () => false), false, 'transient failure after resume must not log in');
+    await api('/api/task-settings', { webSessionMonitor: { enabled: false } });
+    console.log(`WEB_COOLDOWN_PAUSE_HTTP_PASS kind=${degradationCooling ? 'degradation' : 'overload'}; no Web requests/login during cooldown; forced scan respects pause; restart preserves pause; due time unchanged; expiry restores pool and Web checks`);
+  } else if (sharedSlots) {
     await api(`/api/jobs/${foregroundId}/web-login`, {});
     const fgId = foregroundId;
     await wait(async () => (await api("/api/jobs")).body.jobs.find(j => j.id === fgId)?.status === "email_otp");
