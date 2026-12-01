@@ -965,7 +965,9 @@ export function createConsoleApp(options = {}) {
     if (fingerprintHistoryMatch && req.method === "GET") {
       const job = jobs.get(fingerprintHistoryMatch[1]);
       if (!job || job.deleted) throw httpError(404, "账号不存在");
-      sendJson(res, 200, requestUrl.searchParams.has("round") ? modelFingerprint.historyDetail(job.email, requestUrl.searchParams.get("round")) : modelFingerprint.history(job.email, getJobPlanType(job) || "unknown")); return;
+      sendJson(res, 200, requestUrl.searchParams.has("round") ? modelFingerprint.historyDetail(job.email, requestUrl.searchParams.get("round"))
+        : { ...modelFingerprint.history(job.email, getJobPlanType(job) || "unknown"),
+          quality: book.quality(accountLoginEmails.key(job.email), job.createdAt), joinedAt: job.createdAt }); return;
     }
     const fingerprintMatch = /^\/api\/jobs\/([a-f0-9-]+)\/model-fingerprint(?:\/(check))?$/.exec(requestUrl.pathname);
     if (fingerprintMatch && req.method === "POST") {

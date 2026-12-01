@@ -28,7 +28,7 @@ async (page) => {
     ['账号日志与凭据', () => row().getByRole('button', { name: '查看协议日志', exact: true })],
     ['最近操作反馈', () => row().locator('.operation-feedback-trigger')],
     ['降智检测设置', () => page.getByRole('button', { name: '降智检测设置', exact: true })],
-    [/最近 6 轮归因结果/, () => row().locator('.fingerprint-round').last()],
+    [/降智检测历史/, () => row().locator('.fingerprint-round').last()],
   ];
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);

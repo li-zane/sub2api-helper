@@ -62,7 +62,7 @@ async (page) => {
   await run('history-manual-refresh-not-overwritten-by-older-poll', async () => {
     await reload();
     await page.locator('tr.job-row').first().locator('.fingerprint-round').last().click();
-    const modal = page.getByRole('dialog', { name: /最近 6 轮归因结果/ });
+    const modal = page.getByRole('dialog', { name: /降智检测历史/ });
     await modal.getByText('正在读取归因记录…', { exact: true }).waitFor();
     await modal.getByRole('button', { name: '刷新记录', exact: true }).click();
     await modal.locator('.model-name-text').getByText('fresh-model', { exact: true }).waitFor({ timeout: 2000 });

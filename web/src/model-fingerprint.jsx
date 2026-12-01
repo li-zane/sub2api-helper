@@ -1,4 +1,5 @@
 import { consoleFetch as fetch } from "./console-api.mjs";
+import { FingerprintQualityTimeline } from "./fingerprint-quality-timeline.jsx";
 import { AccountText } from "./copyable-account.jsx";
 import { codexStatusEligible, codexStatusBlockReason, usageRestricted } from "./codex-eligibility.mjs";
 import { CustomSelect } from "./custom-select.jsx";
@@ -701,7 +702,9 @@ function FingerprintHistoryDialog({ job, token, onClose }) {
 
   const isInitialLoading = !data && !error;
 
-  return <Dialog title={`${job.email} 最近 6 轮归因结果`} onClose={onClose}><div className="fingerprint-history-panel">
+  return <Dialog title={`${job.email} 降智检测历史`} onClose={onClose}><div className="fingerprint-history-panel">
+    {data && <FingerprintQualityTimeline quality={data.quality} joinedAt={data.joinedAt || job.createdAt} />}
+    <h3>最近 6 次检测记录</h3>
     <div className="fingerprint-history-toolbar">
       <div className="fingerprint-history-meta">
         <span className="history-meta-sub">按时间倒序排列</span>

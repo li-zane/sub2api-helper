@@ -36,6 +36,8 @@ try {
   book.open();
   book.recordQuality("history-1@example.test", "2026-11-02T00:00:00Z", "match", { id: "a", method: "fingerprint" });
   book.recordQuality("history-1@example.test", "2026-11-03T00:00:00Z", "mismatch", { id: "b", method: "candy", source: "scheduled" });
+  for (let i = 0; i < 10; i++) book.recordQuality("history-2@example.test", new Date(Date.UTC(2026, 10, i + 2)).toISOString(),
+    i % 2 ? "mismatch" : "match", { id: `free-${i}`, method: "fingerprint" });
   book.close();
   await fs.writeFile(path.join(temp, "model-fingerprint.json"), JSON.stringify({
     version: 1,
@@ -66,6 +68,15 @@ try {
   assert.deepEqual(account.quality.timeline.map(item => item.status), ["match", "mismatch"]);
   assert.equal(account.quality.currentStatus, "mismatch");
   assert.equal(account.quality.lastCheckedAt, "2026-11-04T00:00:00.000Z");
+  const fingerprintHistory = await api(`/api/jobs/${id(1)}/model-fingerprint/history`);
+  assert.equal(fingerprintHistory.status, 200);
+  assert.deepEqual(fingerprintHistory.data.quality, account.quality);
+  assert(fingerprintHistory.data.joinedAt);
+  assert(fingerprintHistory.data.records.length <= 6);
+  assert.equal((await api(`/api/jobs/${id(1)}/model-fingerprint/history`, { authenticated: false })).status, 403);
+  const freeHistory = await api(`/api/jobs/${id(2)}/model-fingerprint/history`);
+  assert.equal(freeHistory.status, 200);
+  assert.equal(freeHistory.data.quality.timeline.length, 10, "complete history must include non-subscribed accounts and exceed six rounds");
   assert.equal((await api(qualityRoute, { authenticated: false })).status, 403);
   assert.equal((await api(`${qualityRoute}?before=bad`)).status, 400);
   assert.equal((await api(`/api/subscription-history/${"f".repeat(32)}/quality`)).status, 404);

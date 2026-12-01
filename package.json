@@ -45,7 +45,7 @@
     "test:credential-copy": "node test/console-credential-copy-smoke.mjs",
     "test:ui:credential-copy": "node test/run-ui-regressions.mjs --credential-copy",
     "test:ui:subscriptions": "node test/run-ui-regressions.mjs --subscriptions && node test/run-ui-regressions.mjs --subscription-notices",
-    "test:subscriptions": "node test/subscription-history.mjs && node test/subscription-history-sync.mjs && node test/subscription-change-notices.mjs && node test/console-subscription-history-smoke.mjs",
+    "test:subscriptions": "node test/quality-periods.mjs && node test/subscription-history.mjs && node test/subscription-history-sync.mjs && node test/subscription-change-notices.mjs && node test/console-subscription-history-smoke.mjs",
     "test:session-reset": "node test/account-session-reset.mjs && node test/console-session-reset-smoke.mjs",
     "test:reset-credits": "node test/sub2api-reset-credits.mjs && node test/reset-credit-reader.mjs && node test/console-reset-credit-smoke.mjs && node test/console-reset-credit-auto-smoke.mjs",
     "test:ui:session-reset": "node test/run-ui-regressions.mjs --session-reset",

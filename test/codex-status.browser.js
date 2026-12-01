@@ -48,7 +48,12 @@ async (page) => {
     phase = 'queued';
     await route.fulfill({ json: { job: { modelFingerprint: fingerprintState() } } });
   });
-  await page.route('**/api/jobs/*/model-fingerprint/history', route => route.fulfill({ json: { models: [{ model: 'fixture-model' }], records: [{ checkedAt: '2026-11-05T04:00:00Z', status: 'match', models: [] }] } }));
+  await page.route('**/api/jobs/*/model-fingerprint/history', route => route.fulfill({ json: {
+    models: [{ model: 'fixture-model' }], records: [{ checkedAt: '2026-11-05T04:00:00Z', status: 'match', models: [] }],
+    joinedAt: '2026-01-01T00:00:00Z', quality: { timeline: Array.from({ length: 10 }, (_, i) => ({
+      at: new Date(Date.UTC(2026, 0, i + 2)).toISOString(), status: i % 2 ? 'mismatch' : 'match',
+    })) },
+  } }));
   await page.reload();
   await page.waitForFunction(() => document.querySelectorAll('tr.job-row').length === 20);
   const rows = page.locator('tr.job-row'), row = rows.first();
@@ -159,6 +164,21 @@ async (page) => {
       check(await cell.getByRole('button', { name: /独立降智检测设置/ }).isDisabled(), 'settings allowed before pool enabled');
       check(await cell.locator('.fingerprint-cell-body.is-disabled').count() === 1, 'disabled fingerprint did not use existing gray state');
     }
+  });
+  await run('full-quality-periods-survive-recent-round-limit-and-fit-mobile', async () => {
+    await row.locator('.fingerprint-round').last().click();
+    const dialog = page.getByRole('dialog'), timeline = dialog.getByRole('list', { name: '完整降智状态时段' });
+    await timeline.waitFor();
+    check(await timeline.getByRole('listitem').count() === 11, 'complete state history was truncated to six rounds');
+    check((await timeline.getByRole('listitem').first().innerText()).includes('尚未确认'), 'pre-detection interval missing');
+    check((await timeline.getByRole('listitem').last().innerText()).includes('至今'), 'ongoing interval missing');
+    check(await dialog.locator('.fingerprint-timeline-node').count() === 1, 'recent detailed rounds changed');
+    await page.screenshot({ path: `${evidenceDir}/fingerprint-full-history-desktop.png` });
+    await page.setViewportSize({ width: 375, height: 812 });
+    check(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'history dialog horizontal overflow');
+    await page.screenshot({ path: `${evidenceDir}/fingerprint-full-history-mobile.png` });
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1480, height: 1000 });
   });
   await run('desktop-mobile-identity-console-and-screenshots', async () => {
     check(page.url() === initialUrl && (await page.title()).length > 0, 'wrong page identity');

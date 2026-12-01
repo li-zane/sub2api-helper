@@ -1,0 +1,9 @@
+.fingerprint-quality-history { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-subtle); }
+.fingerprint-quality-history h3 { margin: 0 0 8px; font-size: 14px; }
+.fingerprint-quality-history p { margin: 4px 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.fingerprint-quality-history ol { display: grid; gap: 8px; list-style: none; padding: 0; margin: 14px 0 0; max-height: 280px; overflow-y: auto; }
+.fingerprint-quality-history li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; padding: 8px 10px; border-left: 3px solid var(--line-strong); font-size: 12px; }
+.fingerprint-quality-history li.is-match { border-color: var(--emerald); }
+.fingerprint-quality-history li.is-mismatch { border-color: var(--danger); }
+.fingerprint-quality-history li strong { min-width: 5em; }
+.fingerprint-quality-history li > span { color: var(--muted); overflow-wrap: anywhere; }

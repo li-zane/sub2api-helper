@@ -83,7 +83,7 @@ async page => {
   await test('history-shows-precheck-and-final-fallback-with-lazy-transcripts',async()=>{
     await page.setViewportSize({width:1440,height:1000}); await page.reload();
     const row=page.locator('tr.job-row').first(); await row.locator('.fingerprint-round').first().click();
-    const history=page.getByRole('dialog',{name:/最近 6 轮归因结果/}); await history.waitFor();
+    const history=page.getByRole('dialog',{name:/降智检测历史/}); await history.waitFor();
     check((await history.innerText()).includes('已进入糖果兜底'),'fallback stage missing');
     check((await history.innerText()).includes('已跳过兜底，轮换进度已推进'),'new shortcut advancement missing');
     check((await history.innerText()).includes('已跳过兜底，轮换进度保留'),'legacy shortcut should retain its original meaning');
@@ -100,7 +100,7 @@ async page => {
     await page.screenshot({path:evidence+'/precheck-history-mobile.png'});
   });
   await test('combined-degradation-shows-rule-and-raw-fallback-reason',async()=>{
-    const history=page.getByRole('dialog',{name:/最近 6 轮归因结果/});
+    const history=page.getByRole('dialog',{name:/降智检测历史/});
     check(await history.getByText('按规则判为降智',{exact:true}).count()===2,'combined verdict labels missing');
     const unknown=history.getByRole('listitem').filter({hasText:'糖果兜底证据不足，本轮按降智处理'});
     check((await unknown.innerText()).includes('未能提取明确的最终答案'),'raw unknown evidence lost');
