@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import "./degradation-cooldown-limit.mjs";
+import "./degradation-cooldown-relogin.mjs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

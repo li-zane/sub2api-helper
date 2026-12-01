@@ -282,7 +282,7 @@ try {
       post('/api/model-fingerprint/settings',{patch:{degradationCooldown:{maxCooldownCount:first.cooldownCount+1}}}),
     ]);
     const merged=(await get('/api/model-fingerprint/settings')).settings.degradationCooldown;
-    assert.deepEqual(merged,{...cooldown,longTerm:false,rotating:true,maxCooldownCount:first.cooldownCount+1});
+    assert.deepEqual(merged,{...cooldown,reloginEnabled:false,reloginTiming:'end',longTerm:false,rotating:true,maxCooldownCount:first.cooldownCount+1});
     await detect(); assert.equal(account.schedulable,true,'long-term switch off');
     await post(`/api/jobs/${job.id}/tags`,{validity:'轮转'});
     await detect(); await waitFor(async()=>!account.schedulable && (await currentJob()).degradationCooldown.paused);

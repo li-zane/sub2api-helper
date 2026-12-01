@@ -8,13 +8,14 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { seedWebSession } from "./account-web-fixture.mjs";
 
-for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSION_RESET_SCENARIO] : ["manual-proxy", "manual-direct", "automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "oauth-failure", "proxy-changed", "sync-retry", "sync-cancel", "sync-cancel-running", "quota-resume", "queued", "automation-paused", "local-oauth", "oauth-retry", "banned", "batch-default", "batch-delay", "batch-direct", "batch-cancel", "batch-mixed", "manual-disabled", "manual-disable-during-reset", "single-delay", "manual-logout-failure", "pause-failure", "restore-failure", "multi-sync-failure", "multi-original-off", "multi-restore-failure", "legacy-delay", "expired-on-logout", "expired-automatic", "expired-before-reset", "expired-missing", "expired-recovery-failure", "expired-recovery-cancel", "expired-recovery-restart", "expired-cooldown-restart", "expired-still-unauthorized", "expired-route-changed", "expired-route-changed-restart"])) {
+for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSION_RESET_SCENARIO] : ["degradation-start", "degradation-end", "degradation-logout-failure", "degradation-cancel", "degradation-manual-disable", "degradation-retry", "manual-proxy", "manual-direct", "automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "oauth-failure", "proxy-changed", "sync-retry", "sync-cancel", "sync-cancel-running", "quota-resume", "queued", "automation-paused", "local-oauth", "oauth-retry", "banned", "batch-default", "batch-delay", "batch-direct", "batch-cancel", "batch-mixed", "manual-disabled", "manual-disable-during-reset", "single-delay", "manual-logout-failure", "pause-failure", "restore-failure", "multi-sync-failure", "multi-original-off", "multi-restore-failure", "legacy-delay", "expired-on-logout", "expired-automatic", "expired-before-reset", "expired-missing", "expired-recovery-failure", "expired-recovery-cancel", "expired-recovery-restart", "expired-cooldown-restart", "expired-still-unauthorized", "expired-route-changed", "expired-route-changed-restart"])) {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-reset-http-")), email = "reset@example.test";
   const id = "11111111-1111-4111-8111-111111111111", dir = path.join(temp, id), trace = path.join(temp, "trace.jsonl");
   const automatic = ["automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "automation-paused", "expired-automatic"].includes(scenario), direct = ["manual-direct", "batch-direct"].includes(scenario);
   const batch = scenario.startsWith("batch-"), delayed = ["batch-delay", "batch-cancel", "single-delay", "legacy-delay", "automatic-logout-first"].includes(scenario);
   const multi = scenario.startsWith("multi-"), disabled = ["manual-disabled", "manual-disable-during-reset"].includes(scenario);
   const recoverWeb = scenario.startsWith('expired-'), degraded = scenario === 'expired-cooldown-restart';
+  const degradationRelogin = scenario.startsWith('degradation-'), reloginAtStart = scenario === 'degradation-start';
   let failPause = scenario === "pause-failure", failRestore = ["restore-failure", "multi-restore-failure"].includes(scenario);
   let child, headers, logs = "", logouts = 0, updates = 0, creates = 0, failSync = ["sync-retry", "sync-cancel"].includes(scenario), cacheClears = 0;
   let webExpired = false, webProbes = 0;
@@ -24,7 +25,7 @@ for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSIO
   const mutations = [], row = { id: 7, platform: "openai", type: "oauth", name: email, status: "active", schedulable: !automatic && scenario !== "manual-disabled",
     proxy_id: direct ? 0 : 3, group_ids: [91], priority: 17, credentials: { email, access_token: "old", refresh_token: "old-refresh", plan_type: "plus", custom: "retain" } };
   const proxy = { id: 3, name: "Original", protocol: "http", host: "fixed.fixture", port: 8080, ip_address: "198.51.100.3", status: "active" };
-  if (degraded) row.schedulable = false;
+  if (degraded || degradationRelogin) row.schedulable = false;
   if (scenario === 'quota-resume') row.extra = { codex_7d_used_percent: 100, codex_7d_reset_at: new Date(Date.now() + 86400000).toISOString(), auto_reset_credit_enabled: true };
   const second = { ...structuredClone(row), id: 8, schedulable: scenario !== "multi-original-off" };
   const rows = multi ? [row, second] : [row];
@@ -55,7 +56,7 @@ for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSIO
         return json(res, { error: 'fixture expired session' }, 401);
       }
       logouts++; await append({ phase: "logout" });
-      const failed = ["logout-failure", "manual-logout-failure"].includes(scenario);
+      const failed = ["logout-failure", "manual-logout-failure", "degradation-logout-failure"].includes(scenario);
       return json(res, failed ? { error: "fixture logout rejected" } : { ok: true }, failed ? 503 : 200);
     }
     return json(res, { error: "unexpected official request" }, 404);
@@ -158,7 +159,7 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ONBOARDING_OUTPUT_ROOT: temp,
         LOCALAPPDATA: temp, TOSUB2_CREDENTIAL_KEY: "ab".repeat(32), TOSUB2_LINUX_CREDENTIAL_ROOT: path.join(temp, "credentials"), TOSUB2_MAC_CREDENTIAL_ROOT: path.join(temp, "credentials"),
         SUB2API_MONITOR_ENABLED: "0", CHATGPT_BASE: officialBase, AUTH_BASE: officialBase, SESSION_RESET_TRACE: trace,
-        SESSION_RESET_GATE: gate, SESSION_RESET_FAIL_OAUTH: ["oauth-failure", "oauth-retry"].includes(scenario) && !(await fs.access(gate+".retry").then(()=>true,()=>false)) ? "1" : "0", TOSUB2_SESSION_NATIVE_HTTP: "0",
+        SESSION_RESET_GATE: gate, SESSION_RESET_FAIL_OAUTH: ["oauth-failure", "oauth-retry", "degradation-retry"].includes(scenario) && !(await fs.access(gate+".retry").then(()=>true,()=>false)) ? "1" : "0", TOSUB2_SESSION_NATIVE_HTTP: "0",
         SESSION_RESET_WEB_GATE: recoverWeb ? gate + '.web' : '', SESSION_RESET_FAIL_WEB: scenario === 'expired-recovery-failure' ? '1' : '0',
         ONBOARDING_PROTOCOL_SCRIPT: path.resolve("test/mock-session-reset-protocol.mjs") } });
     child.stdout.on("data", b => { logs += b; }); child.stderr.on("data", b => { logs += b; });
@@ -193,7 +194,66 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
     if (automatic) await fs.writeFile(path.join(temp, "overload-cooldown.json"), JSON.stringify({ version: 1, accounts: { [email]: { enabled: true, backend, phase: "cooling", resumeAccountIds: ["7"], coolingUntil: new Date(Date.now() + (scenario === "automatic-overdue" ? -1000 : 1800)).toISOString(),
       ...(scenario === 'automatic-logout-first' ? {phase:'pausing',coolingUntil:null,logoutBeforeCooldown:true,cooldownMinutes:1,resetRequestId:'fixture-logout-first',
         operation:{id:'fixture-cooldown-operation',startedAt:new Date().toISOString(),until:null,cooldownMinutes:1,finishedAt:null}} : {}) } } }));
+    if (degradationRelogin) await fs.writeFile(path.join(temp, 'degradation-cooldown.json'), JSON.stringify({ version: 1, accounts: {
+      [email]: { enabled: true, backend, phase: 'cooling', resumeAccountIds: ['7'], coolingUntil: new Date(Date.now() + 3600000).toISOString(), cooldownMinutes: 60,
+        reloginEnabled: true, reloginTiming: reloginAtStart ? 'start' : 'end', resetRequestId: 'fixture-degradation', cooldownCount: 1,
+        operation: { id: 'round-1', startedAt: new Date().toISOString(), finishedAt: null } },
+    } }));
     await start();
+    if (degradationRelogin) {
+      const expire = async () => {
+        const file = path.join(temp, 'degradation-cooldown.json'), saved = JSON.parse(await fs.readFile(file, 'utf8'));
+        saved.accounts[email].coolingUntil = new Date(Date.now() - 1000).toISOString();
+        await fs.writeFile(file, JSON.stringify(saved));
+      };
+      if (!reloginAtStart) {
+        const state = (await job()).degradationCooldown;
+        assert.equal(state.paused, true); assert.equal(state.reloginTiming, 'end'); assert.equal(logouts, 0); assert.equal(updates, 0);
+        await stop(); await expire(); await start();
+      }
+      if (scenario === 'degradation-logout-failure') {
+        await wait(async () => (await job()).sessionReset?.status === 'failed', 'degradation reset failure not recorded');
+        assert.equal(row.schedulable, false); assert.equal(logouts, 1); assert.equal(updates, 0);
+        await stop(); await start(); assert.equal(row.schedulable, false); assert.equal(logouts, 1);
+        console.log('DEGRADATION_RESET_HTTP_PASS logout failure stays paused across restart'); continue;
+      }
+      await wait(async () => (await fs.readFile(trace, 'utf8')).includes('"phase":"oauth"'), 'degradation reset never reached OAuth');
+      assert.equal(logouts, 1); assert.equal(row.schedulable, false); assert.equal(updates, 0);
+      assert.equal((await job()).sessionReset.source, 'degradation');
+      const routeEvents = (await fs.readFile(trace, 'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(routeEvents.find(e => e.phase === 'logout-route').proxy, 'http://fixed.fixture:8080/');
+      assert.equal(routeEvents.find(e => e.phase === 'web').proxy, 'http://fixed.fixture:8080/');
+      if (scenario === 'degradation-cancel') {
+        assert.equal((await api(`/api/jobs/${id}/cancel`, {})).status, 200);
+        await stop(); await start(); assert.equal(row.schedulable, false); assert.equal(logouts, 1); assert.equal(updates, 0);
+        assert.equal((await job()).sessionReset.status, 'failed');
+        console.log('DEGRADATION_RESET_HTTP_PASS cancellation remains paused without duplicate logout'); continue;
+      }
+      if (scenario === 'degradation-manual-disable') assert.equal((await api(`/api/sub2api/accounts/${id}/schedulable`, { enabled: false })).status, 200);
+      await fs.writeFile(gate, 'continue');
+      if (scenario === 'degradation-retry') {
+        await wait(async () => (await job()).sessionReset?.status === 'failed', 'degradation OAuth failure not recorded');
+        assert.equal(row.schedulable, false); assert.equal(updates, 0);
+        await stop(); await fs.writeFile(gate + '.retry', 'retry'); await fs.unlink(gate); await start();
+        assert.equal((await api(`/api/jobs/${id}/session-reset`, {})).status, 202);
+        await wait(async () => (await fs.readFile(trace, 'utf8')).match(/"phase":"oauth"/g)?.length === 2, 'manual retry never reached OAuth');
+        assert.equal(logouts, 1, 'confirmed logout repeated on manual retry');
+        await fs.writeFile(gate, 'continue');
+      }
+      await wait(async () => (await job()).sessionReset?.status === 'completed', 'degradation session reset not completed');
+      assert.equal(updates, 1); assert.equal(row.proxy_id, 3); assert.equal(row.credentials.access_token, 'reset-new-access');
+      if (reloginAtStart) {
+        assert.equal(row.schedulable, false, 'start re-login resumed before cooldown deadline');
+        assert((await job()).degradationCooldown.reloginCompletedAt);
+        await stop(); await start(); assert.equal(row.schedulable, false); assert.equal(logouts, 1);
+        await stop(); await expire(); await start();
+      }
+      if (scenario === 'degradation-manual-disable') assert.equal(row.schedulable, false, 'manual disable lost to reset completion');
+      else await wait(async () => row.schedulable && !(await job()).degradationCooldown.paused, 'completed re-login did not resume overdue cooling');
+      await stop(); await start(); assert.equal(logouts, 1); assert.equal(updates, 1);
+      assert.equal((await job()).degradationCooldown.cooldownCount, 1);
+      console.log(`DEGRADATION_RESET_HTTP_PASS ${scenario}: pinned IP; pause through logout/login/sync; durable completion; no duplicate logout`); continue;
+    }
     if (scenario !== "automatic-overdue") await api("/api/sub2api/account-status?refresh=1");
     if (scenario === "queued") {
       assert.equal((await api(`/api/jobs/${blockerId}/relogin`, {})).status, 200);

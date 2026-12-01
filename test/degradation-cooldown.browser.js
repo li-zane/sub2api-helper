@@ -25,10 +25,15 @@ async page => {
     await section.getByRole('checkbox',{name:'长效账号降智后冷却'}).check();
     await section.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).fill('90');
     await max.fill('2');
+    const relogin=section.getByRole('checkbox',{name:'退出所有设备并重新登录账号',exact:true});
+    check(!await relogin.isChecked(),'relogin must default off');
+    const timing=section.getByRole('combobox',{name:'降智冷却重登时机',exact:true});
+    check(await timing.isDisabled(),'relogin timing must follow the optional switch');
+    await relogin.check();await timing.click();await page.getByRole('option',{name:'冷却开始时重登',exact:true}).click();
     await section.scrollIntoViewIfNeeded();await page.screenshot({path:evidence+'/cooldown-desktop.png'});
     await save(dialog);
     const rule=(await api()).degradationCooldown;
-    check(rule.enabled&&rule.longTerm&&!rule.rotating&&rule.cooldownMinutes===90&&rule.maxCooldownCount===2,'rule not persisted');
+    check(rule.enabled&&rule.longTerm&&!rule.rotating&&rule.cooldownMinutes===90&&rule.maxCooldownCount===2&&rule.reloginEnabled&&rule.reloginTiming==='start','rule not persisted');
     dialog=await open();check(await dialog.getByRole('spinbutton',{name:'降智冷却时长（分钟）'}).inputValue()==='90','reopen lost duration');
     check(await dialog.getByRole('spinbutton',{name:'最大降智冷却次数',exact:true}).inputValue()==='2','reopen lost maximum');
   });
@@ -36,8 +41,9 @@ async page => {
     await api({degradationCooldown:{cooldownMinutes:120,maxCooldownCount:3}});
     await dialog.getByRole('checkbox',{name:'长效账号降智后冷却'}).uncheck();
     await dialog.getByRole('checkbox',{name:'轮转账号降智后冷却'}).check();
+    await dialog.getByRole('combobox',{name:'降智冷却重登时机',exact:true}).click();await page.getByRole('option',{name:'冷却结束后重登',exact:true}).click();
     await save(dialog);const rule=(await api()).degradationCooldown;
-    check(!rule.longTerm&&rule.rotating&&rule.cooldownMinutes===120&&rule.maxCooldownCount===3,'concurrent duration/maximum overwritten');
+    check(!rule.longTerm&&rule.rotating&&rule.cooldownMinutes===120&&rule.maxCooldownCount===3&&rule.reloginTiming==='end','concurrent duration/maximum overwritten');
   });
   await test('mobile-layout-cancel-and-master-off-preserve-type-choices',async()=>{
     await page.setViewportSize({width:375,height:812});dialog=await open();
@@ -73,6 +79,7 @@ async page => {
       const response=await route.fetch(),data=await response.json();
       if(data.jobs)data.jobs=data.jobs.map(job=>job.email==='review-1@example.test'?{...job,sub2apiInPool:true,sub2apiEnabled:false,codexStatusEligible:false,canCheckModelFingerprint:true,
         degradationCooldown:{paused:true,phase:'cooling',coolingUntil:'2026-11-27T06:00:00Z',validity:'轮转'},
+        sessionReset:{status:'failed',error:'historical reset failure'},
         modelFingerprint:{...job.modelFingerprint,models:[{model:'fixture'}],recentResults:[{status:'mismatch',method:'candy',checkedAt:'2026-11-27T05:00:00Z'}]}}:job);
       await route.fulfill({response,json:data});
     });

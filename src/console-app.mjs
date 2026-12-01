@@ -606,6 +606,7 @@ export function createConsoleApp(options = {}) {
     canStart: email => !inspectionPaused(email) && !shuttingDown && !findJobByEmail(email)?.proxyBindingInProgress,
     getMonitoringSettings: () => ({ intervalMs: 30_000, concurrency: consoleSettings.current.monitoringSettings.overloadCooldownConcurrency }),
     request: requestSub2Api, onChange: invalidateSub2ApiAccountStatusCache,
+    prepareRelogin: (email, event) => prepareCooldownSessionReset(email, { ...event, source: "degradation" }),
     listAccounts: async config => {
       const listing = await listSub2ApiAccounts(config, { withMeta: true });
       if (!listing.complete) throw Error("号池账号列表不完整，降智冷却等待重试");
@@ -3479,6 +3480,7 @@ export function createConsoleApp(options = {}) {
         }
         current();
         await accountSessionResets.complete(job.email);
+        await degradationCooldown.completeReloginLocked(job.email, state.degradationRequestId);
       } catch (error) {
         // A later row/response/save failure must not leave earlier rows enabled.
         const results = await Promise.allSettled(attempted.map(id => requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}/schedulable`, {
@@ -3534,14 +3536,14 @@ export function createConsoleApp(options = {}) {
       sub2ApiOAuth: ["sub2api", "cli"].includes(state.codexAuthMode) ? { baseUrl: config.baseUrl, adminApiKey: config.adminApiKey, proxyId: state.proxyId || null } : null };
   }
 
-  async function startAccountSessionReset(job, { automatic = false, requestId = null, cooldownMinutes = 0 } = {}) {
+  async function startAccountSessionReset(job, { automatic = false, requestId = null, cooldownMinutes = 0, source = "cooldown" } = {}) {
     cooldownMinutes = normalizeSessionResetDelay(cooldownMinutes);
     // The authoritative pool listing below also works before the first status
     // snapshot after restart, including an already-expired cooldown deadline.
     if (!canResetAccountSessions(job, { requirePoolSnapshot: false })) throw httpError(409, "账号正在执行任务或尚未加入号池，暂不能重建会话");
     await reloadMissingJobCredentials(job);
     if (automatic) {
-      const eligible = getAutoRepairEligibility(job);
+      const eligible = getAutoRepairEligibility(job, { degradationRequestId: source === "degradation" ? requestId : null });
       if (!eligible.eligible) throw httpError(409, eligible.reason);
     }
     const config = sub2ApiSettingsConfig, backend = monitorBackendIdentity(config);
@@ -3564,7 +3566,8 @@ export function createConsoleApp(options = {}) {
     const logoutCompletedAt = previous?.status === "failed" && (!job.webSessionAvailable || retrySamePausedReset)
       ? previous.logoutCompletedAt || null : null;
     const state = await accountSessionResets.begin(job.email, { id: requestId || crypto.randomUUID(), backend,
-      jobId: job.id, source: automatic ? "cooldown" : "manual", proxyId, proxyUrl: proxy?.url || null,
+      jobId: job.id, source: automatic ? source : "manual", proxyId, proxyUrl: proxy?.url || null,
+      degradationRequestId: automatic && source === "degradation" ? requestId : previous?.status === "failed" ? previous.degradationRequestId || null : null,
       boundIp: proxy?.ipAddress || null, proxyName: proxy?.name || null, codexAuthMode: consoleSettings.current.codexAuthMode,
       accountIds: records.map(a => String(a.id)), cooldownMinutes, resumeAt: null,
       poolPauseActive: previous?.poolPauseActive === true,
@@ -3582,11 +3585,13 @@ export function createConsoleApp(options = {}) {
     } catch (error) { await accountSessionResets.fail(job.email, error); throw error; }
   }
 
-  function prepareCooldownSessionReset(email, { id, backend, cooldownMinutes = 0, logoutBeforeCooldown = false }) {
+  function prepareCooldownSessionReset(email, { id, backend, cooldownMinutes = 0, logoutBeforeCooldown = false, source = "cooldown" }) {
+    const service = source === "degradation" ? degradationCooldown : overloadCooldown;
     const job = findJobByEmail(email), state = accountSessionResets.get(email);
     if ((dispatchPaused() || inspectionPaused(email)) && state?.id !== id) return { status: "pending" };
     if (!job) return { status: "failed", error: "冷却已到期，但本地账号记录不存在" };
-    if (state?.id === id || state?.source === "manual" && Date.parse(state.startedAt) >= Date.parse(overloadCooldown.accounts.get(email)?.coolingUntil)) {
+    if (state?.id === id || (source === "degradation" ? state?.degradationRequestId === id
+      : state?.source === "manual" && Date.parse(state.startedAt) >= Date.parse(overloadCooldown.accounts.get(email)?.coolingUntil))) {
       if (state.status === "completed") return { status: "completed" };
       return { status: "pending", resumeAt: state.resumeAt || null, logoutCompletedAt: state.logoutCompletedAt || null,
         error: state.status === "failed" ? `会话重建失败：${state.error}；请手动重试` : state.error };
@@ -3595,16 +3600,21 @@ export function createConsoleApp(options = {}) {
       // Dispatch outside the cooldown lock; the account workflow later acquires
       // that lock to recover authorization without reversing lock order.
       const promise = Promise.resolve().then(() => withEmailJobLock(email, async () => {
-        const entry = overloadCooldown.accounts.get(email);
+        const entry = service.accounts.get(email);
         if (shuttingDown || !entry?.resumeAccountIds?.length || entry.resetRequestId !== id || entry.backend !== backend
-          || job.codexEmailGate?.required || consoleSettings.current.overloadAutoCooldownSettings.reauthorizeAfterCooldown !== true) return;
-        try { await startAccountSessionReset(job, { automatic: true, requestId: id, cooldownMinutes: logoutBeforeCooldown ? cooldownMinutes : 0 }); }
+          || dispatchPaused() || inspectionPaused(email) || job.codexEmailGate?.required
+          || (source === "degradation" ? !entry.reloginEnabled : consoleSettings.current.overloadAutoCooldownSettings.reauthorizeAfterCooldown !== true)) return;
+        try { await startAccountSessionReset(job, { automatic: true, requestId: id, source, cooldownMinutes: logoutBeforeCooldown ? cooldownMinutes : 0 }); }
         catch (error) {
-          await accountSessionResets.save(email, { id, source: "cooldown", jobId: job.id, status: "failed", logoutCompletedAt: null,
+          const failed = accountSessionResets.get(email);
+          // Preserve a partially-started reset's confirmed logout and pause.
+          await accountSessionResets.save(email, { id, source, jobId: job.id, status: "failed",
+            degradationRequestId: source === "degradation" ? id : null,
+            logoutCompletedAt: failed?.id === id ? failed.logoutCompletedAt || null : null,
             completedAt: null, startedAt: new Date().toISOString(), error: String(error.message).slice(0, 500) });
-          appendJobLog(job, `[session-reset] 冷却到期后未能启动：${error.message}\n`);
+          appendJobLog(job, `[session-reset] 冷却重登未能启动：${error.message}\n`);
         }
-      })).finally(() => { sessionResetStarts.delete(email); overloadCooldown.trigger(); });
+      })).finally(() => { sessionResetStarts.delete(email); service.trigger(); });
       sessionResetStarts.set(email, promise);
       void promise.catch(error => console.warn(`[session-reset] ${error.message}`));
     }
@@ -9088,8 +9098,9 @@ export function createConsoleApp(options = {}) {
     }
   }
 
-  function getAutoRepairEligibility(job) {
-    if (inspectionPaused(job.email) || degradationCooldown.isPaused(job.email)) return {eligible:false,reason:"账号已暂停巡检或正在降智冷却"};
+  function getAutoRepairEligibility(job, { degradationRequestId = null } = {}) {
+    const ownDegradationReset = degradationRequestId && degradationCooldown.accounts.get(job.email.toLowerCase())?.resetRequestId === degradationRequestId;
+    if (inspectionPaused(job.email) || degradationCooldown.isPaused(job.email) && !ownDegradationReset) return {eligible:false,reason:"账号已暂停巡检或正在降智冷却"};
     if (job.autoRepairBlocked) return { eligible: false, reason: "账号已确认封禁、删除或永久停用" };
     if (automaticLoginBlocked(job, "oauth")) return { eligible: false, reason: loginAutomationPauseMessage(accountLoginPause(job)) };
     if (!job.lastAuthAutomated) return { eligible: false, reason: job.lastAuthAutomationReason || "上次授权不是全自动完成" };

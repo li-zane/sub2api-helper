@@ -1,4 +1,5 @@
 import { OverloadCooldown } from "./overload-cooldown.mjs";
+import crypto from "node:crypto";
 import { degradationCooldownApplies } from "../shared/degradation-cooldown-settings.mjs";
 
 function cooldownCount(entry) {
@@ -8,13 +9,13 @@ function cooldownCount(entry) {
 }
 
 // Reuse durable pause ownership, partial-write recovery and deadline scheduling.
-// Detection policy stays separate from overload counters and never logs out.
+// Detection policy and captured re-login timing stay separate from overload.
 export class DegradationCooldown extends OverloadCooldown {
-  constructor({ getRule, getValidity, canStart = () => true, sharedLock, ...options }) {
+  constructor({ getRule, getValidity, canStart = () => true, sharedLock, prepareRelogin = () => ({ status: "pending", error: "会话重建尚未就绪" }), ...options }) {
     super({ ...options, retryBlocked: true,
       isBlocked: email => { const config = options.getConfig(); return !config?.baseUrl || !config?.adminApiKey || options.isBlocked?.(email); },
       getSettings: () => ({ windowMinutes: 15, threshold: 1, cooldownMinutes: getRule().cooldownMinutes }) });
-    Object.assign(this, { getRule, getValidity, canStart });
+    Object.assign(this, { getRule, getValidity, canStart, prepareRelogin });
     if (sharedLock) this.lock = sharedLock;
   }
 
@@ -34,6 +35,8 @@ export class DegradationCooldown extends OverloadCooldown {
     return { paused: this.isPaused(email), phase: entry?.phase || "idle", coolingUntil: entry?.coolingUntil || null,
       startedAt: entry?.operation?.startedAt || null, cooldownMinutes: entry?.cooldownMinutes || null,
       validity: entry?.validity || null, lastError: entry?.lastError || null, cooldownCount: count, maxCooldownCount,
+      reloginEnabled: entry?.reloginEnabled === true, reloginTiming: entry?.reloginTiming || "end",
+      reloginCompletedAt: entry?.reloginCompletedAt || null,
       limitReached: maxCooldownCount > 0 && count >= maxCooldownCount };
   }
 
@@ -64,6 +67,8 @@ export class DegradationCooldown extends OverloadCooldown {
         const until = new Date(this.now() + rule.cooldownMinutes * 60_000).toISOString();
         await this.update(email, { enabled: true, backend, validity, lastRoundId: round.id, phase: "pausing",
           resumeAccountIds: targets, coolingUntil: until, cooldownMinutes: rule.cooldownMinutes, lastError: null,
+          reloginEnabled: rule.reloginEnabled === true, reloginTiming: rule.reloginTiming || "end",
+          resetRequestId: rule.reloginEnabled ? crypto.randomUUID() : null, reloginCompletedAt: null,
           cooldownCount: Math.min(Number.MAX_SAFE_INTEGER, cooldownCount(previous) + 1),
           operation: { id: round.id, startedAt, until, cooldownMinutes: rule.cooldownMinutes, finishedAt: null } });
         await this.pause(email, config, records);
@@ -71,6 +76,38 @@ export class DegradationCooldown extends OverloadCooldown {
     } catch (error) {
       await this.lock(email, () => this.update(email, { lastError: String(error.message).slice(0, 300) }));
     } finally { this.trigger(); }
+  }
+
+  // The callback only inspects/schedules the durable session-reset workflow.
+  // Never await the account lock while holding the shared scheduling lock.
+  async ensureRelogin(email) {
+    const entry = this.accounts.get(email);
+    if (!entry?.reloginEnabled || entry.reloginCompletedAt) return true;
+    const result = this.prepareRelogin(email, { id: entry.resetRequestId, backend: entry.backend });
+    if (result.status === "completed") {
+      await this.completeReloginLocked(email, entry.resetRequestId);
+      return true;
+    }
+    await this.update(email, { phase: "refreshing", lastError: result.error || null });
+    return false;
+  }
+
+  async completeReloginLocked(email, requestId) {
+    const entry = this.accounts.get(email);
+    if (!requestId || entry?.resetRequestId !== requestId || !entry.resumeAccountIds?.length) return;
+    await this.update(email, { reloginCompletedAt: entry.reloginCompletedAt || new Date(this.now()).toISOString(), phase: "cooling", lastError: null });
+  }
+
+  async pause(email, config, records) {
+    await super.pause(email, config, records);
+    if (this.stopped || this.isBlocked(email) || this.dispatchPaused()) return;
+    const entry = this.accounts.get(email);
+    if (entry?.phase === "cooling" && entry.reloginTiming === "start") await this.ensureRelogin(email);
+  }
+
+  async resume(email, config, records) {
+    if (!await this.ensureRelogin(email)) return;
+    await super.resume(email, config, records);
   }
 
   // Called inside the shared scheduling lock, before a manual pool write.

@@ -125,7 +125,7 @@ function FingerprintDefaultsFields({ value, onChange, disabled = false }) {
   return <section className="fingerprint-defaults" aria-label="默认降智检测规则">
     <RegexPrecheckFields value={value.precheck} onChange={precheck => onChange({ ...value, precheck })} disabled={disabled} />
     <section className="fingerprint-section" aria-label="降智冷却">
-      <div className="section-title-row"><h3>降智冷却</h3><HelpTip label="降智冷却说明">最终检测结论为降智时，暂停账号接收号池请求，保持 IP 和登录状态。冷却到期直接恢复本次暂停的账号。检测异常、证据不足和未标记类型的账号不触发；手动停用优先。关闭开关只停止新增冷却，已经开始的冷却按原定时间结束。</HelpTip></div>
+      <div className="section-title-row"><h3>降智冷却</h3><HelpTip label="降智冷却说明">最终检测结论为降智时，暂停账号接收号池请求，保持原 IP。可选择保留登录状态，或在冷却开始时／结束后退出所有设备并重新登录。到期且重登成功后，恢复本次暂停的账号；失败继续暂停，等待手动重试。检测异常、证据不足和未标记类型的账号不触发；手动停用优先。设置修改仅影响后续冷却，已开始的按原规则完成。</HelpTip></div>
       <label className="task-auto-action-option"><input type="checkbox" checked={cooling.enabled} disabled={disabled} onChange={e => patchCooling({ enabled: e.target.checked })} /><span>启用降智冷却</span></label>
       <div className="fingerprint-number-grid">
         <label className="task-auto-action-option"><input type="checkbox" checked={cooling.longTerm} disabled={disabled || !cooling.enabled} onChange={e => patchCooling({ longTerm: e.target.checked })} /><span>长效账号降智后冷却</span></label>
@@ -135,7 +135,11 @@ function FingerprintDefaultsFields({ value, onChange, disabled = false }) {
         <label className="settings-field"><span>冷却时长（分钟）</span><input aria-label="降智冷却时长（分钟）" type="number" min="1" max="43200" step="1" disabled={disabled || !cooling.enabled} value={cooling.cooldownMinutes} onChange={e => patchCooling({ cooldownMinutes: e.target.value })} /></label>
         <label className="settings-field"><span>最大冷却次数（0 为不限）</span><input aria-label="最大降智冷却次数" type="number" min="0" max={Number.MAX_SAFE_INTEGER} step="1" disabled={disabled || !cooling.enabled} value={cooling.maxCooldownCount} onChange={e => patchCooling({ maxCooldownCount: e.target.value })} /></label>
       </div>
-      <p className="fingerprint-transcript-note">按账号的“时效”标签区分长效／轮转。冷却次数按账号累计，重启保留；达到上限后，即使降智也不再冷却。到期直接恢复；冷却期间暂停自动探测，可手动检测。</p>
+      <label className="task-auto-action-option"><input type="checkbox" checked={cooling.reloginEnabled} disabled={disabled || !cooling.enabled} onChange={e => patchCooling({ reloginEnabled: e.target.checked })} /><span>退出所有设备并重新登录账号</span></label>
+      <label className="settings-field"><span>降智冷却重登时机</span><CustomSelect aria-label="降智冷却重登时机" value={cooling.reloginTiming} disabled={disabled || !cooling.enabled || !cooling.reloginEnabled} onChange={e => patchCooling({ reloginTiming: e.target.value })}>
+        <option value="start">冷却开始时重登</option><option value="end">冷却结束后重登</option>
+      </CustomSelect></label>
+      <p className="fingerprint-transcript-note">按账号的“时效”标签区分长效／轮转。冷却次数按账号累计，重启保留；达到上限后，即使降智也不再冷却。{cooling.reloginEnabled ? cooling.reloginTiming === "start" ? "开始时完成退出所有设备和重登，仍保持号池暂停至原定冷却结束。" : "冷却结束后退出所有设备并重登，成功后恢复号池。" : "保留登录状态，到期直接恢复。"}冷却期间暂停自动探测；重登过程中暂不接受手动检测。</p>
     </section>
     <div className="fingerprint-field-group">
       <label className="settings-field">
@@ -914,8 +918,8 @@ export function ModelFingerprintCell({ job, token, onError, enabledPlanTypes }) 
       按降智处理 · {state.assumedDegraded.recheckPending ? "等待重新检测" : "等待有效检测结果"}
     </span>}
     {job.degradationCooldown?.paused && <span className="fingerprint-cooldown-note" role="status"
-      title={job.degradationCooldown.lastError || "保持 IP 和登录状态，到期直接恢复本次暂停的账号"}>
-      {job.degradationCooldown.lastError ? "降智冷却 · 等待重试" : job.degradationCooldown.phase === "resuming" ? "降智冷却 · 正在恢复" : `降智冷却至 ${displayDateTime(job.degradationCooldown.coolingUntil)}`}
+      title={job.degradationCooldown.lastError || (job.degradationCooldown.reloginEnabled && !job.degradationCooldown.reloginCompletedAt && job.sessionReset?.status === "failed" ? job.sessionReset.error : null) || (job.degradationCooldown.reloginEnabled ? `保持原 IP，${job.degradationCooldown.reloginTiming === "start" ? "冷却开始时" : "冷却结束后"}退出所有设备并重新登录；到期且重登成功后恢复` : "保持 IP 和登录状态，到期直接恢复本次暂停的账号")}>
+      {job.degradationCooldown.lastError || job.degradationCooldown.reloginEnabled && !job.degradationCooldown.reloginCompletedAt && job.sessionReset?.status === "failed" ? "降智冷却 · 等待重试" : job.degradationCooldown.phase === "refreshing" ? "降智冷却 · 等待重登完成" : job.degradationCooldown.phase === "resuming" ? "降智冷却 · 正在恢复" : `降智冷却至 ${displayDateTime(job.degradationCooldown.coolingUntil)}`}
     </span>}
     {job.degradationCooldown?.lastError && !job.degradationCooldown.paused && <span className="fingerprint-cooldown-note" role="status">降智冷却未启动：{job.degradationCooldown.lastError}</span>}
     {job.degradationCooldown?.limitReached && !job.degradationCooldown.paused && <span className="fingerprint-cooldown-note" role="status">
