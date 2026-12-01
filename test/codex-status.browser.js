@@ -178,6 +178,37 @@ async (page) => {
     await page.screenshot({ path: `${evidenceDir}/codex-status-mobile.png` });
     check(!errors.length, errors.join('; '));
   });
+  await run('single-account-chart-tooltip-is-not-clipped', async () => {
+    const search = page.getByRole('textbox', { name: '搜索账号', exact: true });
+    const frame = page.locator('.table-frame');
+    const point = row.locator('.overload-point').last();
+    const tip = row.locator('.overload-tooltip');
+    await page.setViewportSize({ width: 1480, height: 1000 });
+    await search.fill('review-1@example.test');
+    await page.waitForFunction(() => document.querySelectorAll('tr.job-row').length === 1);
+    await frame.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+    await point.hover();
+    await tip.waitFor();
+    check((await tip.innerText()).includes('1005 次'), 'request count missing');
+    await page.screenshot({ path: `${evidenceDir}/codex-status-single-account.png`, animations: 'disabled' });
+    const visibility = await tip.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const frameBottom = el.closest('.table-frame').getBoundingClientRect().bottom;
+      // Hit-test the painted bottom of the tooltip, including the part past the table edge.
+      const pointerEvents = el.style.pointerEvents;
+      el.style.pointerEvents = 'auto';
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 6);
+      el.style.pointerEvents = pointerEvents;
+      return { crossesFrame: rect.bottom - 6 > frameBottom, visible: el.contains(hit),
+        insideViewport: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight };
+    });
+    check(visibility.crossesFrame, 'fixture did not exercise overflow past the bottom of the table');
+    check(visibility.visible, 'chart tooltip is clipped at the bottom of the single-account table');
+    check(visibility.insideViewport, 'chart tooltip overflows the viewport');
+    await page.keyboard.press('Escape');
+    await tip.waitFor({ state: 'detached' });
+    check(!errors.length, errors.join('; '));
+  });
   if (releaseCheck) releaseCheck();
   await page.unrouteAll({ behavior: 'wait' });
   return { passed: results.filter(r => r.passed).length, total: results.length, results };

@@ -1,5 +1,6 @@
 import { consoleFetch as fetch } from "./console-api.mjs";
-import React, { useEffect, useLayoutEffect, useState, useRef, useMemo } from "react";
+import React, { useEffect, useState, useRef, useMemo } from "react";
+import { AnchoredPopover } from "./anchored-popover.jsx";
 import { buildOverloadChart } from "./overload-chart.mjs";
 import { overloadGrid } from "./overload-grid.mjs";
 import { overloadDashboard, overloadEnergy } from "./codex-dashboard.mjs";
@@ -22,8 +23,6 @@ export function OverloadDetection({ job, token, onError }) {
   const [cooldownBusy, setCooldownBusy] = useState(false);
   const [savedCooldown, setSavedCooldown] = useState(null);
   const plotRef = useRef(null);
-  const tooltipRef = useRef(null);
-  const [tooltipOffset, setTooltipOffset] = useState(0);
 
   useEffect(() => {
     if (hovered === null) return;
@@ -72,25 +71,6 @@ export function OverloadDetection({ job, token, onError }) {
   const active = hovered === null ? null : positioned[hovered];
   const errors = [detection?.lastError ? `过载统计：${detection.lastError}` : null,
     detection?.requestError ? `请求统计：${detection.requestError}` : null].filter(Boolean).join("；");
-
-  useLayoutEffect(() => {
-    if (!active || !tooltipRef.current || !plotRef.current) return;
-    const position = () => {
-      const plot = plotRef.current.getBoundingClientRect();
-      const frame = plotRef.current.closest(".table-frame")?.getBoundingClientRect();
-      const width = tooltipRef.current.getBoundingClientRect().width;
-      const left = Math.max(8, (frame?.left ?? 0) + 8);
-      const right = Math.min(window.innerWidth - 8, (frame?.right ?? window.innerWidth) - 8);
-      setTooltipOffset(Math.max(left - plot.left, Math.min(0, right - plot.left - width)));
-    };
-    position();
-    window.addEventListener("resize", position);
-    window.addEventListener("scroll", position, true);
-    return () => {
-      window.removeEventListener("resize", position);
-      window.removeEventListener("scroll", position, true);
-    };
-  }, [active?.start, detection?.overloadUpdatedAt, detection?.requestUpdatedAt, errors]);
 
   async function toggle() {
     if (busy || !eligible) return;
@@ -162,7 +142,7 @@ export function OverloadDetection({ job, token, onError }) {
             </g>
           ))}
         </svg>
-        {active && <div className={`overload-tooltip point-${hovered}`} role="tooltip" ref={tooltipRef} style={{ left: tooltipOffset }}>
+        {active && <AnchoredPopover anchorRef={plotRef} className="overload-tooltip" role="tooltip" onClose={() => setHovered(null)}>
           <span>{intervalLabel(active)}</span>
           {detection?.overloadUpdatedAt && <span>过载统计至：{displayDateTime(detection.overloadUpdatedAt, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>}
           <strong className="overload-tooltip-count"><i aria-hidden="true" />过载 <b>{active.count === null ? "未统计" : `${active.count} 次`}</b></strong>
@@ -170,7 +150,7 @@ export function OverloadDetection({ job, token, onError }) {
           <strong className="overload-tooltip-requests"><i aria-hidden="true" />请求 <b>{active.requestCount === null || active.requestCount === undefined ? "未统计" : `${active.requestCount} 次`}</b></strong>
           {detection?.requestUpdatedAt && <span>请求统计至：{displayDateTime(detection.requestUpdatedAt, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>}
           <span className="overload-scale-note">{errors ? "同步异常，保留上次成功数据；" : ""}独立缩放</span>
-        </div>}
+        </AnchoredPopover>}
         {errors && eligible && <span className="overload-error" role="img" aria-label={errors} title={errors}>!</span>}
       </div>
       <OverloadEnergy value={dashboard.total} enabled={enabled} />

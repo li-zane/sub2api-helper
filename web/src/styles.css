@@ -3802,11 +3802,9 @@ button.status-toggle.on .status-toggle-thumb {
 
 /* Modern Dark Frosted Glass Overload Chart Popover Tooltip */
 .overload-tooltip {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
   z-index: 85;
-  min-width: 175px;
+  width: max-content;
+  min-width: min(175px, calc(100vw - 16px));
   padding: 9px 12px;
   border-radius: 10px;
   background: rgba(24, 24, 27, 0.94);
@@ -3821,7 +3819,6 @@ button.status-toggle.on .status-toggle-thumb {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.25);
   pointer-events: none;
   animation: overloadTipFade 120ms ease-out;
-  white-space: nowrap;
 }
 
 @keyframes overloadTipFade {
@@ -3844,7 +3841,6 @@ button.status-toggle.on .status-toggle-thumb {
   margin-bottom: 2px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
   display: block;
-  white-space: nowrap;
 }
 
 .overload-tooltip-count,
@@ -8657,21 +8653,6 @@ select option {
     max-width: 100%;
     width: 100%;
   }
-}
-
-
-/* Elevate table row when overload tooltip is active so it renders above sticky thead */
-.table-frame tbody tr:has(.overload-tooltip),
-.table-frame tbody td:has(.overload-tooltip) {
-  position: relative !important;
-  z-index: 90 !important;
-}
-
-
-/* When in the first row of table, flip overload tooltip downwards to prevent clipping against table top boundary */
-.table-frame tbody tr:first-child .overload-tooltip {
-  bottom: auto !important;
-  top: calc(100% + 8px) !important;
 }
 
 
