@@ -121,6 +121,14 @@ import {AccountSessionResets,sessionResetPending} from ${JSON.stringify(pathToFi
 let resets;
 const loadResets=AccountSessionResets.prototype.load;
 AccountSessionResets.prototype.load=async function(...args){await loadResets.apply(this,args);resets=this;};
+// Reset state becomes visible before its caller releases the login slot.
+// Keep this interval observable so the cooling assertion exercises that race.
+const saveReset=AccountSessionResets.prototype.save;
+AccountSessionResets.prototype.save=async function(email,changes){
+ const result=await saveReset.call(this,email,changes);
+ if(changes?.status==='cooling')await new Promise(resolve=>setTimeout(resolve,200));
+ return result;
+};
 for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFingerprintService]){
  const start=Klass.prototype.start;
  Klass.prototype.start=async function(...args){
@@ -267,7 +275,10 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       }
     }
     if (delayed) {
-      await wait(async () => (await job()).sessionReset?.status === 'cooling', 'delay did not enter cooling');
+      await wait(async () => {
+        const current = await job();
+        return current.sessionReset?.status === 'cooling' && current.status === 'queued';
+      }, 'delay did not finish entering cooling');
       assert.equal(logouts, 1); assert.equal(updates, 0);
       assert.equal(row.schedulable, false);
       assert.equal((await api(`/api/sub2api/accounts/${id}/schedulable`, { enabled: true })).status, 409);
