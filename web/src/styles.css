@@ -9301,6 +9301,10 @@ select option {
 .codex-status-filters { flex-wrap: wrap; justify-content: center; width: 132px; gap: 3px 8px; }
 .codex-status-filters .codex-status-title { flex-basis: 100%; }
 .codex-status-filters .column-filter-btn { width: auto; gap: 3px; padding: 0 5px; font-size: 10px; }
+.bound-ip-filters { flex-wrap: wrap; justify-content: center; gap: 3px 8px; }
+.bound-ip-filters .bound-ip-title { flex-basis: 100%; }
+.bound-ip-filters .column-filter-btn { width: auto; gap: 3px; padding: 0 5px; font-size: 10px; }
+.column-filter-search { box-sizing: border-box; width: calc(100% - 16px); margin: 0 8px 8px; min-width: 0; }
 
 .status-badge.inspection_paused {color:#40516a;background:#eef2f7;border-color:#cbd5e1;}
 

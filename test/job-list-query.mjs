@@ -32,7 +32,7 @@ const rows = [
 ].map(row => ({ ...row, email: row.id + "@internal.test", loginEmail: row.id + "@example.test" }));
 const globalOptions = {
   statuses: ["queued", "working", "completed", "banned"], planTypes: ["free", "team"], planTypeUnknown: true,
-  sub2apiPools: ["error", "not_added", "unknown", "added"], sub2apiEnabled: ["disabled", "unknown", "enabled"],
+  sub2apiPools: ["error", "not_added", "unknown", "added"], sub2apiEnabled: ["disabled", "unknown", "enabled"], boundIps: [],
 };
 const stats = { normal: 1, abnormal: 2, pending: 2, active: 2, webSessionChecks: 1, queued: 1, completed: 2 };
 function run(source, filters = {}, page = 1, emails = null) {
@@ -53,7 +53,7 @@ function run(source, filters = {}, page = 1, emails = null) {
 }
 const empty = run([], {}, 99);
 assert.deepEqual(empty.pagination, { page: 1, pageSize: 2, total: 0, totalPages: 1, totalAll: 0 });
-assert.deepEqual(empty.filterOptions, { statuses: [], planTypes: [], planTypeUnknown: false, sub2apiPools: [], sub2apiEnabled: [] });
+assert.deepEqual(empty.filterOptions, { statuses: [], planTypes: [], planTypeUnknown: false, sub2apiPools: [], sub2apiEnabled: [], boundIps: [] });
 assert.equal(empty.filter.active, false);
 assert.deepEqual(empty.jobs, []); assert.deepEqual(empty.selection, []);
 const end = run(rows, {}, 999);
@@ -78,4 +78,13 @@ assert.deepEqual(combined.monitored, ["e"], "invoke expensive filters only after
 assert.deepEqual([combined.filter.requested, combined.filter.matched, combined.filter.search], [2, 1, "EXAMPLE"]);
 assert.equal(run(rows, {}, 1, ["a@internal.test"]).pagination.total, 0, "exact match is against current login email");
 assert.equal(run(rows, { fingerprint: "bogus", status: "bogus", search: " " }).filter.active, false);
+const ipRows = Array.from({ length: 45 }, (_, i) => ({ ...rows[4], id: String(i),
+  boundProxies: [{ ipAddress: i % 2 ? "198.51.100.1" : "198.51.100.2", status: i % 2 ? "expired" : "normal" }] }));
+assert.equal(run(ipRows, { boundIp: "198.51.100.2" }, 2).pagination.total, 23);
+assert.deepEqual(run(ipRows, { boundIp: "198.51.100.2" }, 2).jobs.map(j => j.id), ["4", "6"]);
+assert.equal(run(ipRows, { boundIpStatus: "expired", sub2apiEnabled: "enabled" }).selection.length, 22);
+assert.equal(run(ipRows, { boundIpStatus: "normal", boundIp: "198.51.100.1" }).pagination.total, 0);
+assert.deepEqual(run(ipRows, { search: "missing" }).filterOptions.boundIps, ["198.51.100.1", "198.51.100.2"]);
+assert.equal(run([{ ...ipRows[0], boundProxies: [{ ipAddress: "a", status: "normal" }, { ipAddress: "b", status: "expired" }] }],
+  { boundIp: "a", boundIpStatus: "expired" }).pagination.total, 0, "IP and status match the same binding");
 console.log("JOB_LIST_QUERY_PASS live account index, single row projection, global stats/options, filters, pagination and cross-page selection");

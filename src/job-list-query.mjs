@@ -1,5 +1,6 @@
 import { displayLoginStatus } from "./login-automation-pause.mjs";
 import { hasJobTotpKey } from "./task-auto-state.mjs";
+import { BOUND_IP_STATUS_LABELS, matchesBoundIp } from "../shared/bound-ip-filter.mjs";
 
 const STATUSES = [
   "queued", "starting", "working", "password", "mfa_otp", "totp_starting", "password_add_starting",
@@ -22,6 +23,8 @@ export function normalizeJobFilters(source = {}) {
     sub2apiEnabled: oneOf(lower(source.sub2apiEnabled), ["enabled", "disabled", "unknown"]),
     overload: oneOf(source.overload, ["overloaded", "normal"]),
     fingerprint: oneOf(source.fingerprint, ["match", "mismatch"]),
+    boundIp: lower(source.boundIp),
+    boundIpStatus: oneOf(source.boundIpStatus, Object.keys(BOUND_IP_STATUS_LABELS)),
   };
 }
 
@@ -38,6 +41,7 @@ function matches(row, f, query, poolValue, enabledValue, isCheckingSession) {
   if (f.webSession && (blocked ? "banned" : job.webSessionStatus || "absent") !== f.webSession) return false;
   if (f.accountType === "pool_only" && !job.poolOnly) return false;
   if (f.accountType === "password_totp" && (job.poolOnly || job.loginMode !== "password" || !hasJobTotpKey(job))) return false;
+  if (!matchesBoundIp(row.boundProxies, f)) return false;
   return !query || String(job.loginEmail || job.email).toLowerCase().includes(query)
     || String(job.remark || "").toLowerCase().includes(query)
     || String(planType || "").toLowerCase().includes(query) || String(pool.planType || "").toLowerCase().includes(query)
@@ -50,7 +54,7 @@ function matches(row, f, query, poolValue, enabledValue, isCheckingSession) {
 export function projectJobList(jobs, { filters, emails, requestedPage, pageSize, webSessionChecks }, {
   readRow, isCheckingSession, matchesMonitoring, toSelection, toDetail,
 }) {
-  const plans = new Set(), pools = new Set(), enabled = new Set(), statuses = new Set();
+  const plans = new Set(), pools = new Set(), enabled = new Set(), statuses = new Set(), boundIps = new Set();
   const stats = { normal: 0, abnormal: 0, pending: 0, active: webSessionChecks, webSessionChecks, queued: 0, completed: 0 };
   const emailSet = emails?.length ? new Set(emails) : null;
   const query = filters.search.toLowerCase();
@@ -66,6 +70,7 @@ export function projectJobList(jobs, { filters, emails, requestedPage, pageSize,
     const enabledValue = pool.enabled === true ? "enabled" : pool.enabled === false ? "disabled" : "unknown";
     if (planType) plans.add(planType); else planTypeUnknown = true;
     pools.add(poolValue); enabled.add(enabledValue); statuses.add(row.displayStatus || displayLoginStatus(job));
+    for (const proxy of row.boundProxies || []) if (proxy.ipAddress) boundIps.add(proxy.ipAddress);
     stats[health]++;
     if (active) stats.active++;
     if (job.status === "queued") stats.queued++;
@@ -90,7 +95,7 @@ export function projectJobList(jobs, { filters, emails, requestedPage, pageSize,
     pagination: { page, pageSize, total, totalPages, totalAll: jobs.length },
     filter: { active: Boolean(emailSet) || Object.values(filters).some(Boolean), ...filters, requested: emails?.length || 0, matched: total },
     filterOptions: { statuses: STATUSES.filter(s => statuses.has(s)), planTypes: [...plans].sort(), planTypeUnknown,
-      sub2apiPools: [...pools], sub2apiEnabled: [...enabled] },
+      sub2apiPools: [...pools], sub2apiEnabled: [...enabled], boundIps: [...boundIps].sort() },
     stats,
   };
 }

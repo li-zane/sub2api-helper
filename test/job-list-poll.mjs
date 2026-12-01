@@ -14,7 +14,7 @@ assert.deepEqual(JSON.parse(post.options.body), { page: 2, emails, search: "A & 
 assert.equal(buildJobListRequest({ page: 1, emails: [], search: " ", lockedOnly: false }).url, "/api/jobs?page=1");
 assert.deepEqual(jobFilterOptions({ planTypes: ["custom"], planTypeUnknown: true, statuses: ["bad", "constructor", "completed"],
   sub2apiPools: ["new", "added"], sub2apiEnabled: "disabled" }), {
-  planTypeOptions: ["custom"], planTypeUnknown: true, statusOptions: ["completed"], sub2apiPoolOptions: ["added"], sub2apiEnabledOptions: [],
+  planTypeOptions: ["custom"], planTypeUnknown: true, statusOptions: ["completed"], sub2apiPoolOptions: ["added"], sub2apiEnabledOptions: [], boundIpOptions: [],
 });
 
 const original = [

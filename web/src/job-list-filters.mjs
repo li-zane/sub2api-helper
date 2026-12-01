@@ -43,6 +43,7 @@ export function jobFilterOptions(options) {
     statusOptions: known(options?.statuses, JOB_STATUS_LABELS),
     sub2apiPoolOptions: known(options?.sub2apiPools, SUB2API_POOL_FILTER_LABELS),
     sub2apiEnabledOptions: known(options?.sub2apiEnabled, SUB2API_ENABLED_FILTER_LABELS),
+    boundIpOptions: Array.isArray(options?.boundIps) ? options.boundIps : [],
   };
 }
 

@@ -7,9 +7,11 @@ export function createJobListService(deps) {
     try {
       poolState = await deps.loadPoolState();
     } catch (error) {
-      if (filters.sub2apiPool || filters.sub2apiEnabled) throw error;
+      if (filters.sub2apiPool || filters.sub2apiEnabled || filters.boundIp || filters.boundIpStatus) throw error;
     }
     const allJobs = deps.listJobs();
+    try { await deps.loadBoundProxies?.(allJobs, poolState); }
+    catch (error) { if (filters.boundIp || filters.boundIpStatus) throw error; }
     await deps.ensureSubscriptionHistoryFresh();
     await Promise.all(allJobs.map(deps.inspectWebSession));
     const result = projectJobList(allJobs, {

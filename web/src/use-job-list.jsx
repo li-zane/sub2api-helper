@@ -8,7 +8,7 @@ export const JOB_LIST_POLL_INTERVAL_MS = 900;
 
 const DEFAULT_FILTERS = {
   emails: [], search: "", lockedOnly: false, webSession: "", summary: "", accountType: "",
-  status: "", planType: "", sub2apiPool: "", sub2apiEnabled: "", overload: "", fingerprint: "",
+  status: "", planType: "", sub2apiPool: "", sub2apiEnabled: "", overload: "", fingerprint: "", boundIp: "", boundIpStatus: "",
 };
 const EMPTY_SELECTION = new Set();
 const EMPTY_ROWS = [];
@@ -166,8 +166,9 @@ export function useJobList({ token, onData, onError, getRequestContext }) {
   const { filters, page } = request;
   const { search: searchQuery, summary: summaryFilter, webSession: webSessionFilter, lockedOnly, emails: emailFilter,
     accountType: accountTypeFilter, planType: planTypeFilter, sub2apiPool: sub2apiPoolFilter,
-    sub2apiEnabled: sub2apiEnabledFilter, status: statusFilter, overload: overloadFilter, fingerprint: fingerprintFilter } = filters;
-  const { planTypeOptions, statusOptions, sub2apiPoolOptions, sub2apiEnabledOptions, planTypeUnknown } = filterOptions;
+    sub2apiEnabled: sub2apiEnabledFilter, status: statusFilter, overload: overloadFilter, fingerprint: fingerprintFilter,
+    boundIp: boundIpFilter, boundIpStatus: boundIpStatusFilter } = filters;
+  const { planTypeOptions, statusOptions, sub2apiPoolOptions, sub2apiEnabledOptions, planTypeUnknown, boundIpOptions } = filterOptions;
   const currentRead = useRef(null);
 
   useLayoutEffect(() => {
@@ -216,7 +217,7 @@ export function useJobList({ token, onData, onError, getRequestContext }) {
     [selectionIndex, selectedJobIds],
   );
   const allPageSelected = pageJobIds.size > 0 && [...pageJobIds].every(id => selectedJobIds.has(id));
-  const hasJobFilters = Boolean(summaryFilter || searchQuery.trim() || lockedOnly || webSessionFilter || emailFilter.length || accountTypeFilter || statusFilter || planTypeFilter || sub2apiPoolFilter || sub2apiEnabledFilter || overloadFilter || fingerprintFilter);
+  const hasJobFilters = Boolean(summaryFilter || searchQuery.trim() || lockedOnly || webSessionFilter || emailFilter.length || accountTypeFilter || statusFilter || planTypeFilter || sub2apiPoolFilter || sub2apiEnabledFilter || overloadFilter || fingerprintFilter || boundIpFilter || boundIpStatusFilter);
   const availablePlanTypes = [...new Set([
     ...planTypeOptions,
     ...jobs.map(job => job.planType).filter(Boolean),
@@ -266,6 +267,7 @@ export function useJobList({ token, onData, onError, getRequestContext }) {
     availablePlanTypes, refreshJobs: () => dispatch({ type: "refresh" }),
     accountTypeFilter, planTypeFilter, planTypeUnknown, sub2apiPoolFilter, sub2apiPoolOptions, sub2apiEnabledFilter,
     sub2apiEnabledOptions, statusFilter, statusOptions, overloadFilter, fingerprintFilter,
+    boundIpFilter, boundIpStatusFilter, boundIpOptions,
   };
 }
 

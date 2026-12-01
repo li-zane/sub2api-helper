@@ -4,6 +4,7 @@ import { AnchoredPopover } from "./anchored-popover.jsx";
 import { OVERLOAD_FILTER_LABELS, FINGERPRINT_FILTER_LABELS } from "./codex-status-filter.mjs";
 import { JOB_STATUS_LABELS, SUB2API_POOL_FILTER_LABELS, SUB2API_ENABLED_FILTER_LABELS } from "./job-list-filters.mjs";
 import { formatPlanTypeLabel } from "./plan-type-label.mjs";
+import { BOUND_IP_STATUS_LABELS } from "../../shared/bound-ip-filter.mjs";
 
 export function JobListTable({ list, selectionEnabled, paginationEnabled, operationPending, planTypeMapping, renderRow }) {
   const {
@@ -11,6 +12,7 @@ export function JobListTable({ list, selectionEnabled, paginationEnabled, operat
     applyColumnFilter, page, setPage, pagination, availablePlanTypes,
     accountTypeFilter, planTypeFilter, planTypeUnknown, sub2apiPoolFilter, sub2apiPoolOptions, sub2apiEnabledFilter,
     sub2apiEnabledOptions, statusFilter, statusOptions, overloadFilter, fingerprintFilter,
+    boundIpFilter, boundIpStatusFilter, boundIpOptions,
   } = list;
   const isLoading = listPhase === "loading";
   const statusText = isLoading
@@ -122,7 +124,19 @@ export function JobListTable({ list, selectionEnabled, paginationEnabled, operat
                 <th className="recent-operation-heading">最近操作</th>
                 <th className="recent-operation-time-heading">最近操作时间</th>
                 <th className="added-time-heading">添加时间</th>
-                <th className="bound-ip-heading">绑定 IP</th>
+                <th className="bound-ip-heading">
+                  <div className="column-filter-heading bound-ip-filters">
+                    <span className="bound-ip-title">绑定 IP</span>
+                    <ColumnHeaderFilter title="绑定 IP" buttonLabel="IP" value={boundIpFilter}
+                      onChange={value => applyColumnFilter("boundIp", value)} searchable
+                      options={[{ value: "", label: "全部" }, ...[...new Set([...(boundIpOptions || []), ...(boundIpFilter ? [boundIpFilter] : [])])].map(value => ({ value, label: value }))]}
+                      activeLabel={boundIpFilter || "全部"} align="right" />
+                    <ColumnHeaderFilter title="IP 状态" buttonLabel="状态" value={boundIpStatusFilter}
+                      onChange={value => applyColumnFilter("boundIpStatus", value)}
+                      options={[{ value: "", label: "全部" }, ...Object.entries(BOUND_IP_STATUS_LABELS).map(([value, label]) => ({ value, label }))]}
+                      activeLabel={BOUND_IP_STATUS_LABELS[boundIpStatusFilter] || "全部"} align="right" />
+                  </div>
+                </th>
                 <th className="codex-status-heading" aria-label="Codex 状态">
                   <div className="column-filter-heading codex-status-filters">
                     <span className="codex-status-title">Codex 状态</span>
@@ -166,8 +180,9 @@ export function JobListTable({ list, selectionEnabled, paginationEnabled, operat
   );
 }
 
-function ColumnHeaderFilter({ title, value, onChange, options, activeLabel, align = "left", buttonLabel }) {
+function ColumnHeaderFilter({ title, value, onChange, options, activeLabel, align = "left", buttonLabel, searchable = false }) {
   const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
   const containerRef = useRef(null);
   const active = Boolean(value);
 
@@ -201,7 +216,7 @@ function ColumnHeaderFilter({ title, value, onChange, options, activeLabel, alig
       <button
         type="button"
         className={`column-filter-btn ${active ? "active" : ""} ${open ? "open" : ""}`}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => { setSearch(""); setOpen((prev) => !prev); }}
         title={`筛选${title}（当前：${activeLabel}）`}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -227,8 +242,9 @@ function ColumnHeaderFilter({ title, value, onChange, options, activeLabel, alig
               </button>
             )}
           </div>
+          {searchable && <input className="column-filter-search" type="search" aria-label={`查找${title}`} placeholder="查找 IP" value={search} onChange={event => setSearch(event.target.value)} />}
           <div className="column-filter-options">
-            {options.map((opt) => {
+            {options.filter(opt => !searchable || !opt.value || opt.label.toLowerCase().includes(search.trim().toLowerCase())).map((opt) => {
               const isSelected = value === opt.value;
               return (
                 <button

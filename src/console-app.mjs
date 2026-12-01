@@ -90,6 +90,7 @@ import { AccountSessionResets, sessionResetPending, sessionResetBlocksAutomation
 import { createProxyImporter, listAllSub2ApiProxies } from "./sub2api-proxy-create.mjs";
 import { createProxyEditor, proxyExpiryTime } from "./sub2api-proxy-edit.mjs";
 import { addressOf, createIproyalPatrol, dashboardSource } from "./iproyal-patrol.mjs";
+import { boundIpStatus } from "../shared/bound-ip-filter.mjs";
 import { poolAccountError } from "../web/src/pool-account-error.mjs";
 import { ProxyRotation, rankRotationExits, rebindPoolProxies, rotationCityKey } from "./proxy-rotation.mjs";
 import { proxyRemovalAccounts, proxyRemovalRevision, moveProxyRemovalAccount } from "./proxy-removal.mjs";
@@ -427,6 +428,10 @@ export function createConsoleApp(options = {}) {
     accounts: new Map(),
   };
   let publicProxyCatalog = { backend: null, proxies: new Map() };
+  // Complete inventory for bound-IP filters; active-only lookups must not
+  // erase expired/disabled nodes from this snapshot.
+  let boundProxyCatalog = { backend: null, fetchedAt: 0, proxies: new Map() };
+  let boundProxyCatalogPromise = null;
   const stopProxyUsage = onProxyRequestUsed(({route}) => {
     if (shuttingDown || !sub2ApiSettingsConfig) return;
     for (const job of jobs.values()) {
@@ -2253,6 +2258,7 @@ export function createConsoleApp(options = {}) {
   const queryJobs = createJobListService({
     syncCompletedOutputs, getCachedPoolState: () => sub2ApiAccountStatusCache,
     loadPoolState: loadSub2ApiAccountStatus, listJobs: listUniqueJobs, ensureSubscriptionHistoryFresh,
+    loadBoundProxies: loadBoundProxyCatalog,
     inspectWebSession: inspectAccountWebSession, pageSize: PAGE_SIZE, webSessionChecks: () => activeWebSessionChecks,
     readRow: readJobListRow, isCheckingSession: job => activeWebSessionCheckAccounts.has(job.email.toLowerCase()),
     matchesMonitoring: matchesMonitoringFilters, toSelection: publicSelectionJob, toDetail: publicJobDetails,
@@ -2273,7 +2279,7 @@ export function createConsoleApp(options = {}) {
   function readJobListRow(job, poolState) {
     const pool = getSub2ApiAccountStatusForJob(job, poolState), blocked = accountAutomationBlocked(job.email);
     return { job, pool, blocked, displayStatus:inspectionPaused(job.email)?"inspection_paused":displayLoginStatus(job), planType: getJobPlanType(job, poolState, pool), active: occupiesActiveSlot(job),
-      health: accountHealth(job, pool, blocked, accountSessionResets.get(job.email)) };
+      health: accountHealth(job, pool, blocked, accountSessionResets.get(job.email)), boundProxies: boundProxyFilters(job, pool) };
   }
 
   function matchesMonitoringFilters({ job, pool: sub2ApiStatus, blocked, planType }, filters, poolState) {
@@ -7420,6 +7426,7 @@ export function createConsoleApp(options = {}) {
   }
 
   async function loadSub2ApiAccountStatus({ forceRefresh = false } = {}) {
+    if (forceRefresh) boundProxyCatalog.fetchedAt = 0;
     const config = sub2ApiSettingsConfig || sub2ApiMonitorConfig;
     if (!config?.baseUrl || !config?.adminApiKey) {
       sub2ApiAccountStatusCache = { backend: null, fetchedAt: null, accounts: new Map() };
@@ -7638,6 +7645,7 @@ export function createConsoleApp(options = {}) {
 
   function invalidateSub2ApiAccountStatusCache() {
     sub2ApiAccountStatusCache = { backend: null, fetchedAt: null, accounts: new Map() };
+    boundProxyCatalog.fetchedAt = 0;
   }
 
   async function importSub2ApiPoolOnlyAccounts(remoteAccounts) {
@@ -8233,11 +8241,48 @@ export function createConsoleApp(options = {}) {
     return [...new Set(publicBoundProxies(proxyIds, job).map((proxy) => proxy.ipAddress).filter(Boolean))];
   }
 
+  async function loadBoundProxyCatalog(allJobs, poolState) {
+    const config = sub2ApiSettingsConfig || sub2ApiMonitorConfig;
+    if (!config?.baseUrl || !config?.adminApiKey) {
+      boundProxyCatalog = { backend: null, fetchedAt: 0, proxies: new Map() };
+      return;
+    }
+    if (!allJobs.some(job => normalizeStoredProxyId(job.assignedProxyId))
+      && ![...(poolState?.accounts?.values() || [])].some(account => account.proxyIds?.length)) return;
+    const backend = monitorBackendIdentity(config);
+    if (boundProxyCatalog.backend === backend && Date.now() - boundProxyCatalog.fetchedAt < consoleSettings.current.monitoringSettings.accountStatusIntervalSeconds * 1000) return;
+    if (boundProxyCatalogPromise) {
+      await boundProxyCatalogPromise;
+      return loadBoundProxyCatalog(allJobs, poolState);
+    }
+    const pending = (async () => {
+      const proxies = normalizeSub2ApiProxyList(await listAllSub2ApiProxies(requestSub2Api, config));
+      boundProxyCatalog = { backend, fetchedAt: Date.now(), proxies: new Map(proxies.map(proxy => [proxy.id, publicSub2ApiProxy(proxy, config)])) };
+    })();
+    boundProxyCatalogPromise = pending;
+    try { await pending; }
+    catch (error) {
+      if (boundProxyCatalog.backend === backend) boundProxyCatalog = { backend, fetchedAt: 0, proxies: new Map() };
+      throw error;
+    } finally { if (boundProxyCatalogPromise === pending) boundProxyCatalogPromise = null; }
+  }
+
+  function boundProxyFilters(job, pool) {
+    const backend = monitorBackendIdentity(sub2ApiSettingsConfig || sub2ApiMonitorConfig);
+    const catalog = boundProxyCatalog.backend === backend ? boundProxyCatalog.proxies : new Map();
+    const ids = pool.inPool === true ? pool.proxyIds || [] : [job.assignedProxyId].filter(Boolean);
+    return publicBoundProxies(ids, job).map(binding => {
+      const proxy = catalog.get(binding.id);
+      return { ipAddress: String(proxy?.detectedIpAddress || proxy?.ipAddress || binding.ipAddress || "").trim().toLowerCase(),
+        status: boundIpStatus(proxy ? { ...proxy, iproyal: iproyal.lookup(backend, addressOf(proxy)) } : null) };
+    });
+  }
+
   function publicBoundProxies(proxyIds, job = null) {
     const config = sub2ApiSettingsConfig || sub2ApiMonitorConfig;
     const catalog = config && publicProxyCatalog.backend === monitorBackendIdentity(config) ? publicProxyCatalog.proxies : new Map();
     return [...new Set(proxyIds.map(normalizeStoredProxyId).filter(Boolean))].map((id) => {
-      const proxy = catalog.get(id);
+      const proxy = catalog.get(id) || (config && boundProxyCatalog.backend === monitorBackendIdentity(config) ? boundProxyCatalog.proxies.get(id) : null);
       const local = normalizeStoredProxyId(job?.assignedProxyId) === id ? job : null;
       return { id, name: proxy?.name || local?.boundProxyName || `代理 ${id}`, ipAddress: proxy?.detectedIpAddress || proxy?.ipAddress || local?.boundIp || null,
         city: proxy?.city || null, region: proxy?.region || null, country: proxy?.country || null, quality: proxy?.quality || null };

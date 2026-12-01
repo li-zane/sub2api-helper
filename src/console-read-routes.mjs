@@ -4,7 +4,7 @@ const SUBSCRIPTION_RECORD = /^\/api\/subscription-history\/([a-f0-9]{32})\/crede
 const SUBSCRIPTION_QUALITY = /^\/api\/subscription-history\/([a-f0-9]{32})\/quality$/;
 const JOB_FILTER_PARAMS = [
   "search", "lockedOnly", "accountType", "status", "planType", "sub2apiPool",
-  "sub2apiEnabled", "overload", "fingerprint", "webSession", "summary",
+  "sub2apiEnabled", "overload", "fingerprint", "webSession", "summary", "boundIp", "boundIpStatus",
 ];
 
 function pageNumber(value) {
