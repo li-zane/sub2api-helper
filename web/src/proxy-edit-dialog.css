@@ -43,3 +43,12 @@
 @media (max-width: 640px) {
   .proxy-edit-dialog { width: calc(100vw - 16px); }
 }
+.proxy-delete-accounts { display: grid; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-subtle); }
+.proxy-delete-accounts h3 { margin: 0; font-size: 14px; }
+.proxy-delete-accounts ul { margin: 0; padding-left: 20px; max-height: 120px; overflow-y: auto; overflow-wrap: anywhere; }
+.proxy-delete-accounts fieldset { display: grid; gap: 10px; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.proxy-delete-accounts label { display: flex; align-items: baseline; gap: 8px; line-height: 1.5; }
+.proxy-delete-accounts label input { flex: none; }
+.proxy-delete-accounts .proxy-delete-method { flex-wrap: wrap; align-items: center; }
+.proxy-delete-method select { width: 100%; min-width: 0; padding: 8px; font: inherit; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); }
+.proxy-delete-accounts p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--muted); }

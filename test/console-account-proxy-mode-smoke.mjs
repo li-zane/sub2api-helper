@@ -578,6 +578,87 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   assert.equal(pinnedTraces[0].oauthProxyId, "3");
   assert.equal(new URL(pinnedTraces[0].proxy).hostname, proxies[2].host);
   await fs.unlink(failLogin);
+  assert.equal((await post('/api/task-settings', { accountProxyMode: 'sub2api' })).status, 200);
+  const deletionPreview = async id => {
+    const r = await fetch(`${base}/api/sub2api/proxies/${id}?deletion=1`, { headers });
+    assert.equal(r.status, 200); return r.json();
+  };
+  const deleteWithAccounts = async (id, preview, accountAction) => {
+    const r = await fetch(`${base}/api/sub2api/proxies/${id}`, { method: 'DELETE', headers,
+      body: JSON.stringify({ revision: preview.revision, accountsRevision: preview.deletion.revision, accountAction }) });
+    return { status: r.status, body: await r.json() };
+  };
+  const removalNode = id => ({ id, name: `Deletion fixture ${id}`, protocol: 'http', host: `delete-${id}.invalid`,
+    port: 8080, ip_address: `192.0.2.${id}`, status: 'active' });
+  proxies.push(removalNode(90));
+  assert.equal((await post(bindingRoute, { proxyId: 90, relogin: false })).status, 202);
+  let preview = await deletionPreview(90);
+  assert(preview.deletion.accounts.some(account => account.email === target.email));
+  assert(preview.deletion.availableIpCount > 0);
+  const extraReference = { id: 990, platform: 'anthropic', type: 'apikey', proxy_id: 90, status: 'active', schedulable: true, credentials: {} };
+  accounts.push(extraReference);
+  assert.equal((await deleteWithAccounts(90, preview, 'binding')).status, 409, 'new reference must require a fresh confirmation');
+  accounts.splice(accounts.indexOf(extraReference), 1);
+  preview = await deletionPreview(90);
+  rejectProxyUpdateAccountId = accountId;
+  const rejectedRemoval = await deleteWithAccounts(90, preview, 'binding');
+  assert.notEqual(rejectedRemoval.status, 200);
+  assert(proxies.some(node => node.id === 90), 'failed migration deleted old node');
+  assert.equal(accounts.find(account => account.id === accountId).proxy_id, 90, 'failed migration lost old binding');
+  rejectProxyUpdateAccountId = null;
+  const removalLogins = (await readTrace()).length;
+  response = await deleteWithAccounts(90, await deletionPreview(90), 'binding');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert(response.body.accounts.every(account => account.proxyId && !account.paused));
+  assert(!proxies.some(node => node.id === 90));
+  assert.equal((await readTrace()).length, removalLogins, 'binding deletion logged in');
+  assert.equal((await page()).jobs.find(job => job.id === target.id).assignedProxyId, accounts.find(account => account.id === accountId).proxy_id);
+  console.log('PROXY_DELETE_MIGRATION_PASS preview; stale references; failed migration preserves proxy; local and pool bindings; no login');
+
+  proxies.push(removalNode(91));
+  assert.equal((await post(bindingRoute, { proxyId: 91, relogin: false })).status, 202);
+  const beforeRemovalRelogin = (await readTrace()).length;
+  response = await deleteWithAccounts(91, await deletionPreview(91), 'relogin');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  await waitFor(async () => (await readTrace()).length > beforeRemovalRelogin && (await page()).jobs.find(job => job.id === target.id)?.status === 'completed');
+  assert.equal((await readTrace()).length, beforeRemovalRelogin + 1);
+  assert(!proxies.some(node => node.id === 91));
+  console.log('PROXY_DELETE_RELOGIN_PASS migrated pool first; old proxy removed; exactly one reauthorization');
+
+  proxies.push(removalNode(92));
+  assert.equal((await post(bindingRoute, { proxyId: 92, relogin: false })).status, 202);
+  accounts.push({ ...extraReference, id: 992, proxy_id: 92 });
+  for (const node of proxies) assert.equal((await setPolicy(node.id, true)).status, 200);
+  preview = await deletionPreview(92);
+  assert.equal(preview.deletion.availableIpCount, 0);
+  response = await deleteWithAccounts(92, preview, 'binding');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert(response.body.accounts.every(account => account.paused && account.proxyId === null));
+  assert(!proxies.some(node => node.id === 92));
+  assert.equal(accounts.find(account => account.id === accountId).schedulable, false);
+  assert.equal(accounts.find(account => account.id === accountId).proxy_id, 0);
+  assert.equal(accounts.find(account => account.id === 992).schedulable, false);
+  assert.equal(accounts.find(account => account.id === 992).proxy_id, 0);
+  let pausedJob = (await page()).jobs.find(job => job.id === target.id);
+  assert.equal(pausedJob.inspectionPaused, true);
+  await stopConsole(); await startConsole();
+  pausedJob = (await page()).jobs.find(job => job.id === target.id);
+  assert.equal(pausedJob.inspectionPaused, true, 'pause lost after restart');
+  assert.equal(pausedJob.sub2apiEnabled, false);
+  assert.equal(pausedJob.assignedProxyId, null);
+  console.log('PROXY_DELETE_NO_CAPACITY_PASS pauses persisted; pool disabled before unbinding; pool-only references; restart');
+
+  for (const node of proxies) assert.equal((await setPolicy(node.id, false)).status, 200);
+  proxies.push(removalNode(93));
+  const otherRoute = `/api/jobs/${otherJob.id}/proxy-binding`;
+  assert.equal((await post(otherRoute, { proxyId: 93, relogin: false })).status, 202);
+  preview = await deletionPreview(93);
+  assert(preview.deletion.availableIpCount > 0);
+  response = await deleteWithAccounts(93, preview, 'pause');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert(response.body.accounts.every(account => account.paused));
+  assert.equal((await page()).jobs.find(job => job.id === otherJob.id).inspectionPaused, true);
+  console.log('PROXY_DELETE_EXPLICIT_PAUSE_PASS honors no-switch choice even with spare IPs');
   console.log("console account proxy mode smoke passed: exit-IP balancing, concurrent imports, fixed login route, IP switch, logout, reauthorization, failed-login freshness, sync retry, cooldown expiry and restart recovery");
 } catch (error) {
   error.message += `\nConsole output:\n${consoleLogs}`;

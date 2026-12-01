@@ -92,6 +92,7 @@ import { createProxyEditor, proxyExpiryTime } from "./sub2api-proxy-edit.mjs";
 import { addressOf, createIproyalPatrol, dashboardSource } from "./iproyal-patrol.mjs";
 import { poolAccountError } from "../web/src/pool-account-error.mjs";
 import { ProxyRotation, rankRotationExits, rebindPoolProxies, rotationCityKey } from "./proxy-rotation.mjs";
+import { proxyRemovalAccounts, proxyRemovalRevision, moveProxyRemovalAccount } from "./proxy-removal.mjs";
 
 export function createConsoleApp(options = {}) {
   options = { host: "127.0.0.1", port: 4399, ...options };
@@ -1449,7 +1450,11 @@ export function createConsoleApp(options = {}) {
     if (proxyEditMatch && ["GET", "PUT", "PATCH", "DELETE"].includes(req.method)) {
       const config = sub2ApiSettingsConfig;
       const proxyId = Number(proxyEditMatch[1]);
-      if (req.method === "GET") sendJson(res, 200, await sub2ApiProxyEditor.get(config, proxyId));
+      if (req.method === "GET") {
+        const result = await sub2ApiProxyEditor.get(config, proxyId);
+        if (requestUrl.searchParams.has("deletion")) result.deletion = await previewProxyRemoval(config, proxyId);
+        sendJson(res, 200, result);
+      }
       else {
         const body = await readJson(req);
         const deleting = req.method === "DELETE";
@@ -3756,12 +3761,13 @@ export function createConsoleApp(options = {}) {
 
   async function forceReloginJob(job, options = {}, context = {}) {
     const automatic = context.autoRepair || context.webSessionMonitorRepair || context.automatic;
+    const canRelogin = () => canForceRelogin(context.proxyRemoval ? { ...job, proxyBindingInProgress: false } : job);
     if (automatic && !context.sessionReset && sessionResetAutomationPaused(job.email)) throw httpError(409, "一键重登尚未成功，自动授权已暂停");
     if (automatic && inspectionPaused(job.email)) throw httpError(409,"该账号已暂停 helper 自动巡检");
     if (automatic && automaticLoginBlocked(job, "oauth")) throw httpError(409, loginAutomationPauseMessage(accountLoginPause(job)));
     await automationBlockWrites.get(job.email.toLowerCase());
     if (sessionResetPending(accountSessionResets.get(job.email)) && !context.sessionReset) throw httpError(409, "会话重建正在进行，请等待完成");
-    if (!canForceRelogin(job)) {
+    if (!canRelogin()) {
       throw httpError(409, "当前任务正在进行中，不能重新登录");
     }
     await reloadMissingJobCredentials(job);
@@ -3769,7 +3775,7 @@ export function createConsoleApp(options = {}) {
     if (context.sessionReset && !activeSessionReset(job)) throw httpError(409, "一键重登已停止，号池保持暂停");
     job.webSessionMonitorRepair = context.webSessionMonitorRepair === true;
     if (!context.sessionReset) job.proxyUrl = effectiveAccountProxyUrl(job.proxyUrl, consoleSettings.current.globalProxyUrl);
-    if (!canForceRelogin(job)) {
+    if (!canRelogin()) {
       throw httpError(409, "当前任务正在进行中，不能重新登录");
     }
     if (Object.hasOwn(options, "proxyUrl")) {
@@ -8637,7 +8643,125 @@ export function createConsoleApp(options = {}) {
     proxyDiagnostics.enqueue(pool, [...proxiesById.values()].filter(proxy => boundIds.has(proxy.id) || !isSub2ApiProxyExpired(proxy)));
   }
 
+  async function proxyRemovalContext(config, proxyId) {
+    const sequence = ++proxyObservationSequence;
+    const [listing, raw] = await Promise.all([listSub2ApiAccounts(config, { withMeta: true }), listAllSub2ApiProxies(requestSub2Api, config)]);
+    if (!listing.complete) throw httpError(409, "号池账号列表不完整，请重新读取后再删除");
+    if (monitorBackendIdentity(config) !== monitorBackendIdentity(sub2ApiSettingsConfig)) throw httpError(409, "号池后端已变化，请重新读取代理");
+    const proxies = normalizeSub2ApiProxyList(raw);
+    observePoolBindings(config, sequence, listing.accounts, new Map(proxies.map(proxy => [proxy.id, proxy])));
+    const accounts = proxyRemovalAccounts(proxyId, listing.accounts, [...jobs.values()], row => accountLoginEmails.key(sub2ApiAccountEmail(row)), email => accountLoginEmails.key(email));
+    const removed = proxies.find(proxy => proxy.id === proxyId);
+    const available = proxies.filter(proxy => proxy.id !== proxyId && proxyIpKey(proxy) !== proxyIpKey(removed || {})
+      && proxy.status === 'active' && proxy.url && !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config, proxy)
+      && !(Date.parse(iproyal.lookup(monitorBackendIdentity(config), proxyIpKey(proxy))?.expiresAt) <= Date.now()));
+    return { accounts, available, rows: listing.accounts, revision: proxyRemovalRevision(accounts) };
+  }
+
+  async function previewProxyRemoval(config, proxyId) {
+    const state = await proxyRemovalContext(config, proxyId);
+    return { revision: state.revision, availableIpCount: new Set(state.available.map(proxyIpKey)).size,
+      accounts: state.accounts.map(account => {
+        const job = account.managed && account.email && findJobByEmail(account.email);
+        return { key: account.key, email: account.email || `号池账号 #${account.rows[0]?.id}`, canRelogin: Boolean(job && canLogoutAllSessions(job)) };
+      }) };
+  }
+
+  async function migrateProxyRemovalAccounts(config, proxyId, body) {
+    if (!['binding', 'relogin', 'pause'].includes(body.accountAction)) throw httpError(400, "请选择绑定账号的处理方式");
+    let state = await proxyRemovalContext(config, proxyId);
+    if (body.accountsRevision !== state.revision) throw httpError(409, "代理绑定账号已变化，请重新读取后确认");
+    const backend = monitorBackendIdentity(config);
+    const outcomes = [];
+    const lockAccounts = index => {
+      if (index === state.accounts.length) return migrate();
+      const key = state.accounts[index].key;
+      if (emailJobLocks.has(key)) throw httpError(409, "绑定账号正在执行操作，请完成后重试");
+      return withEmailJobLock(key, () => lockAccounts(index + 1));
+    };
+    const migrate = async () => {
+      const related = state.accounts.flatMap(account => account.jobs);
+      for (const job of related) {
+        if (isActive(job.status) || job.child || job.proxyBindingInProgress || job.poolRefreshAction || webSessionCheckPending(job)
+          || sessionResetAutomationPaused(job.email) || ['pending', 'queued', 'running'].includes(job.autoTaskStatus)) {
+          throw httpError(409, "绑定账号正在执行任务，请完成后重试");
+        }
+      }
+      const ids = state.accounts.flatMap(account => account.rows.map(row => `${backend}:${row.id}`));
+      for (const job of related) job.proxyBindingInProgress = true;
+      for (const id of ids) proxyBindingPoolIds.add(id);
+      try {
+        await Promise.allSettled([...profileProxyWrites]);
+        state = await proxyRemovalContext(config, proxyId);
+        if (body.accountsRevision !== state.revision) throw httpError(409, "代理绑定账号已变化，请重新读取后确认");
+        if (body.accountAction === 'relogin' && state.available.length && state.accounts.some(account => {
+          const job = account.managed && account.email && findJobByEmail(account.email);
+          return !job || !canLogoutAllSessions({ ...job, proxyBindingInProgress: false });
+        })) throw httpError(409, "部分账号没有可用登录会话，请选择仅切换绑定 IP 或暂停账号");
+        const counts = new Map();
+        for (const row of state.rows) {
+          const proxy = state.available.find(item => item.id === Number(row.proxy_id));
+          if (proxy) counts.set(proxyIpKey(proxy), (counts.get(proxyIpKey(proxy)) || 0) + 1);
+        }
+        for (const account of state.accounts) {
+          if (backend !== monitorBackendIdentity(sub2ApiSettingsConfig)) throw httpError(409, "号池后端已变化，已停止删除");
+          const available = state.available.filter(proxy => !isSub2ApiProxyExpired(proxy) && !allocationBlocked(config, proxy));
+          available.sort((a, b) => (counts.get(proxyIpKey(a)) || 0) - (counts.get(proxyIpKey(b)) || 0) || a.id - b.id);
+          const proxy = body.accountAction === 'pause' ? null : available[0] || null;
+          const fields = ["authorizationProxySelected", "assignedProxyId", "boundIp", "boundProxyName", "proxyUrl", "fixedProxy", "manualProxyBinding", "proxyMoveFromIds", "proxyFallbackActive"];
+          const previous = account.jobs.map(job => [job, Object.fromEntries(fields.map(key => [key, job[key]]))]);
+          const outcome = await moveProxyRemovalAccount({
+            account, proxy, identityOf: sub2ApiAccountEmail,
+            read: id => getSub2ApiAccount(config, id),
+            write: (id, target) => requestSub2Api(config, `/api/v1/admin/accounts/${id}`, { method: "PUT", body: JSON.stringify({ proxy_id: target }) }),
+            pause: async () => {
+              if (account.managed && account.email) { book.pause(account.email, true); modelFingerprint.invalidateAccount(account.email); }
+              for (const row of account.rows) {
+                const current = await getSub2ApiAccount(config, row.id);
+                if (!current || current.platform !== row.platform || current.type !== row.type || sub2ApiAccountEmail(current) !== sub2ApiAccountEmail(row)
+                  || Number(current.proxy_id || 0) !== Number(row.proxy_id || 0)) throw httpError(409, "号池账号已变化，已停止删除");
+                await requestSub2Api(config, `/api/v1/admin/accounts/${row.id}/schedulable`, { method: "POST", body: JSON.stringify({ schedulable: false }) });
+                const saved = await getSub2ApiAccount(config, row.id);
+                if (saved?.schedulable !== false) throw httpError(502, "号池停用尚未确认，保留原 IP 绑定");
+              }
+            },
+            saveLocal: async () => {
+              for (const job of account.jobs) {
+                job.manualProxyBinding = true; job.proxyMoveFromIds = []; job.proxyFallbackActive = false;
+                await saveJobProxyBinding(job, proxy);
+                touch(job);
+              }
+            },
+            restoreLocal: async () => {
+              for (const [job, saved] of previous) { Object.assign(job, saved); await saveStoredLoginCredentials(job.email, job); await saveJobMetadata(job); }
+            },
+          });
+          outcomes.push(outcome);
+          if (proxy) counts.set(proxyIpKey(proxy), (counts.get(proxyIpKey(proxy)) || 0) + Math.max(1, account.rows.length));
+          if (proxy && body.accountAction === 'relogin') {
+            const job = findJobByEmail(account.email);
+            await revokeAllAccountSessions({ ...job, proxyUrl: proxy.url, fixedProxy: true });
+            await forceReloginJob(job, { proxyUrl: proxy.url }, { poolRefreshAction: "switch-proxy", proxyRemoval: true });
+            await saveJobMetadata(job);
+            outcome.relogin = true;
+          }
+          for (const job of account.jobs) appendJobLog(job, `[proxy-delete] ${proxy ? `已迁移至代理 #${proxy.id}` : "已暂停巡检并停用号池账号，等待分配新 IP"}。\n`);
+        }
+        return outcomes;
+      } catch (error) {
+        if (outcomes.length) error.message += `；已处理 ${outcomes.length} 个账号，原代理保留，请重新读取后继续`;
+        throw error;
+      } finally {
+        for (const job of related) job.proxyBindingInProgress = false;
+        for (const id of ids) proxyBindingPoolIds.delete(id);
+        invalidateSub2ApiAccountStatusCache();
+      }
+    };
+    return lockAccounts(0);
+  }
+
   async function deleteUnusedSub2ApiProxy(config, proxyId, body) {
+    let accounts;
     const operation = accountProxyAssignmentPromise.catch(() => {}).then(() =>
       sub2ApiProxyEditor.remove(config, proxyId, body, async (target, id) => {
         const backend = monitorBackendIdentity(target);
@@ -8656,13 +8780,16 @@ export function createConsoleApp(options = {}) {
         if ([...jobs.values()].some(job => job.proxyMoveFromIds?.includes(id))) {
           throw httpError(409, "正在等待原绑定账号重新登录并同步号池，完成后可删除代理");
         }
-        if (reserved || [...jobs.values()].some(job => normalizeStoredProxyId(job.assignedProxyId) === id)) {
+        if (reserved) throw httpError(409, "代理正在分配，请完成后再删除");
+        if (body.accountAction !== undefined) accounts = await migrateProxyRemovalAccounts(config, id, body);
+        if ([...jobs.values()].some(job => !job.deleted && normalizeStoredProxyId(job.assignedProxyId) === id)) {
           throw httpError(409, "本地账号已绑定或正在分配此代理，请先更换绑定");
         }
         // Sub2API checks its own account bindings when handling the DELETE.
       }));
     accountProxyAssignmentPromise = operation;
-    return operation;
+    const result = await operation;
+    return accounts ? { ...result, accounts } : result;
   }
 
   async function assignSub2ApiProxies(accounts, { reassign = false } = {}) {

@@ -47,14 +47,16 @@ async page => {
     if (Object.hasOwn(patch, 'allocationPaused')) node.allocationPaused = patch.allocationPaused;
     return route.fulfill({ json: { ip: node.ipAddress, ipCostCny: node.ipCostCny, ipAddedAt: null, allocationPaused: node.allocationPaused } });
   });
-  await page.route(/\/api\/sub2api\/proxies\/\d+$/, async route => {
+  await page.route(/\/api\/sub2api\/proxies\/\d+(?:\?deletion=1)?$/, async route => {
     const request = route.request(), id = Number(new URL(request.url()).pathname.split('/').at(-1));
     check(Boolean(request.headers()['x-console-token']), 'editor request has no console authentication');
     const node = nodes.find(node => node.id === id);
     if (request.method() === 'GET') {
       reads.push(id);
       if (failRead) return route.fulfill({ status: 502, json: { error: 'fixture read unavailable' } });
-      return route.fulfill({ json: { proxy: node, revision: revision(id, node.status) } });
+      return route.fulfill({ json: { proxy: node, revision: revision(id, node.status),
+        deletion: { revision: 'fixture-bindings', availableIpCount: id === 9 ? 0 : 2,
+          accounts: node.accountCount ? [{ email: 'bound@example.test', canRelogin: true }] : [] } } });
     }
     if (request.method() === 'PATCH') {
       const body = request.postDataJSON();
@@ -329,6 +331,13 @@ async page => {
     await confirm.getByText('Updated SOCKS', { exact: true }).waitFor();
     const cancel = confirm.getByRole('button', { name: '取消', exact: true });
     check(await cancel.evaluate(el => el === document.activeElement), 'cancel did not receive initial focus');
+    await confirm.getByText('该 IP 仍绑定 1 个账号', { exact: true }).waitFor();
+    const method = confirm.getByRole('combobox', { name: '删除代理后的 IP 切换方式' });
+    await method.selectOption('relogin');
+    await confirm.getByRole('radio', { name: '不切换，暂停巡检并停用号池账号', exact: true }).check();
+    check(await method.count() === 0, 'pause choice still asks for a switching method');
+    await confirm.getByRole('radio', { name: /切换到其他可分配 IP/ }).check();
+    check(await method.inputValue() === 'binding', 'switch choice did not restore binding-only default');
     const bounds = await confirm.boundingBox();
     check(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 375, 'mobile confirmation exceeds viewport');
     await page.screenshot({ path: evidence + '/proxy-delete-mobile.png' });
@@ -338,6 +347,7 @@ async page => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await remove.click();
     rejectDelete = true;
+    await confirm.getByRole('combobox', { name: '删除代理后的 IP 切换方式' }).selectOption('relogin');
     await confirm.getByRole('button', { name: '确认删除' }).click();
     await confirm.getByRole('alert').getByText('号池仍有账号使用此代理，请先更换绑定').waitFor();
     check(nodes.length === 3, 'failed deletion removed an entry');
@@ -352,6 +362,7 @@ async page => {
     check(!nodes.some(node => node.id === 8), 'selected node remained');
     check(deletes.length === 2 && deletes.every(({ id, body }) => id === 8 && body.revision === revision(8)),
       'delete targeted the wrong node or skipped version checking');
+    check(deletes.every(({ body }) => body.accountAction === 'relogin' && body.accountsRevision === 'fixture-bindings'), 'account migration choice or confirmation snapshot missing');
     check(await parent.getByText('Updated SOCKS', { exact: true }).count() === 0, 'deleted node is still rendered');
     check(errors.length === 0, errors.join('; '));
     check(consoleIssues.length === 0, consoleIssues.join('; '));
@@ -390,7 +401,12 @@ async page => {
     await confirm.getByText('Solo node', { exact: true }).waitFor();
     rejectDelete = true;
     await confirm.getByRole('button', { name: '确认删除' }).click();
-    await confirm.getByRole('alert').getByText('号池仍有账号使用此代理，请先更换绑定').waitFor();
+    try {
+      await confirm.getByRole('alert').getByText('号池仍有账号使用此代理，请先更换绑定').waitFor();
+    } catch (error) {
+      await page.screenshot({ path: evidence + '/delete-failure.png' });
+      throw Error(error.message + ' | dialog=' + await confirm.innerText().catch(() => 'closed') + ' | deletes=' + JSON.stringify(deletes));
+    }
     check(nodes.some(node => node.id === 9), 'failed delete removed target');
     await page.screenshot({ path: evidence + '/card-delete-confirm-mobile.png' });
     rejectDelete = false;

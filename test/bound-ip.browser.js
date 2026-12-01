@@ -126,6 +126,17 @@ async page => {
       check(await fact(deleted, '添加时间').innerText() === '2025/12/01 08:00:00', 'saved date lost');
       check(await fact(deleted, '历史绑定账号').innerText() === '2 个', 'saved count lost');
       const search = dialog.getByRole('searchbox', { name: '搜索可绑定代理' });
+      const filters = dialog.getByRole('group', { name: '可绑定代理状态筛选', exact: true });
+      for (const [label, count] of [['可分配', 3], ['用量耗尽', 1], ['已过期', 2], ['分配冷却中', 2]]) {
+        await filters.getByRole('button', { name: label, exact: true }).click();
+        check(await options.locator('.bound-ip-node').count() === count, 'incorrect filter: ' + label);
+      }
+      await search.fill('Usage');
+      check(await options.locator('.bound-ip-node').count() === 1, 'search did not combine with allocation filter');
+      await filters.getByRole('button', { name: '可分配', exact: true }).click();
+      await dialog.getByText('没有匹配的代理', { exact: true }).waitFor();
+      check(await options.locator('.bound-ip-node').count() === 0, 'empty result leaked nodes');
+      await filters.getByRole('button', { name: '全部', exact: true }).click();
       await search.fill('Exhausted');
       check(await options.locator('.bound-ip-node').count() === 1, 'option search broken');
       await current.scrollIntoViewIfNeeded();

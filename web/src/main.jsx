@@ -79,7 +79,7 @@ import "./styles.css";
 import { logoutAccountSessions, proxySwitchSelectionState } from "./account-session-actions.mjs";
 import { ProxyQualityPanel } from "./proxy-quality.jsx";
 import { proxyMatches } from './proxy-search.mjs';
-import { allocatableIpCount, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
+import { PROXY_ALLOCATION_FILTERS, allocatableIpCount, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
 import './proxy-inventory.css';
 import { WebLoginBatch } from "./web-login-batch.jsx";
 import { FingerprintSettingsButton, ModelFingerprintPolicyContext, readEnabledPlanTypes } from "./model-fingerprint.jsx";
@@ -6601,7 +6601,7 @@ function ProxyManagementCards({ proxies, ...props }) {
     const timer = setInterval(() => setNow(Date.now()), 60000);
     return () => clearInterval(timer);
   }, []);
-  const filters = [['all', '全部'], ['available', '可分配'], ['exhausted', '用量耗尽'], ['expired', '已过期'], ['cooldown', '分配冷却中']];
+  const filters = PROXY_ALLOCATION_FILTERS;
   const visible = proxies.filter(node => proxyMatchesAllocationFilter(node, statusFilter, now)
     && proxyMatches({ ipAddress: node.ipAddress, names: [node.name], nodes: [node] }, query));
   return <>

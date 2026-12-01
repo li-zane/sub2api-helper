@@ -4,7 +4,7 @@ import { AccessibleDialog } from "./accessible-dialog.jsx";
 import { displayDateTime } from "./display-time.mjs";
 import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { proxyMatches } from './proxy-search.mjs';
-import { proxyAllocatable, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
+import { PROXY_ALLOCATION_FILTERS, proxyAllocatable, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
 import { deferredDialog } from './deferred-dialog.jsx';
 import "./bound-ip-dialog.css";
 
@@ -54,6 +54,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   const [target, setTarget] = useState(null);
   const [busy, setBusy] = useState(null);
   const [query, setQuery] = useState('');
+  const [allocationFilter, setAllocationFilter] = useState('all');
   const pending = useRef(false);
 
   useEffect(() => {
@@ -80,6 +81,10 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   const reloginUnavailable = unavailable || (job.canLogoutAllSessions !== true ? "重新登录需要可用的登录会话；仍可仅切换绑定 IP" : "");
   const isCurrent = id => id === 0 ? !isBound : currentIds.size === 1 && currentIds.has(id);
   const close = () => { if (!pending.current) onClose(); };
+  const visibleGroups = (options?.groups || []).map(group => ({ ...group,
+    nodes: group.nodes.filter(node => proxyMatchesAllocationFilter(node, allocationFilter)
+      && proxyMatches({ ...group, nodes: [node], names: [node.name] }, query)),
+  })).filter(group => group.nodes.length);
 
   async function submit(event, relogin = false) {
     event.preventDefault();
@@ -117,9 +122,15 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
         <label className="bound-ip-search">查找代理
           <input type="search" aria-label="搜索可绑定代理" placeholder="IP、名称或城市" value={query} onChange={event => setQuery(event.target.value)} />
         </label>
+        <div className="proxy-inventory-filters" role="group" aria-label="可绑定代理状态筛选">
+          {PROXY_ALLOCATION_FILTERS.map(([value, label]) => <button key={value} type="button"
+            aria-pressed={allocationFilter === value} disabled={Boolean(busy)}
+            onClick={() => { setAllocationFilter(value); setTarget(null); }}>{label}</button>)}
+        </div>
+        {!visibleGroups.length && <p className="bound-ip-notice" role="status">没有匹配的代理</p>}
         <fieldset className="bound-ip-options" disabled={busy || Boolean(unavailable)}>
           <legend className="sr-only">目标绑定</legend>
-          {options.groups.filter(group => proxyMatches(group, query)).map(group => <div className="bound-ip-option-group" key={group.ipAddress}>
+          {visibleGroups.map(group => <div className="bound-ip-option-group" key={group.ipAddress}>
             <div className="bound-ip-option-heading">
               <strong>{group.ipAddress}</strong><span>已绑定 {group.accountCount} 个账号</span>
             </div>

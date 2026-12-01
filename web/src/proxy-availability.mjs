@@ -1,5 +1,7 @@
 // The API applies connection, expiry and allocation gates. Count distinct exit
 // IPs, while also honoring local switch updates before the next server refresh.
+export const PROXY_ALLOCATION_FILTERS = [['all', '全部'], ['available', '可分配'], ['exhausted', '用量耗尽'], ['expired', '已过期'], ['cooldown', '分配冷却中']];
+
 export function proxyExpired(proxy, now = Date.now()) {
   return proxy.status === 'expired' || [proxy.expiresAt, proxy.iproyal?.expiresAt].some(value => {
     const at = Date.parse(value);
