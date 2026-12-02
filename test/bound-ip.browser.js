@@ -1,5 +1,5 @@
 async page => {
-  const results = [], errors = [], submissions = [], modes = [];
+  const results = [], errors = [], submissions = [], modes = [], forces = [];
   const evidence = "__UI_TEST_EVIDENCE_DIR__";
   const check = (value, message) => { if (!value) throw new Error(message); };
   const test = async (name, run) => {
@@ -74,9 +74,10 @@ async page => {
     const request = route.request();
     check(Boolean(request.headers()["x-console-token"]), "missing authentication");
     check(request.url().includes(activeJob.id), "wrong account");
-    const { proxyId, relogin } = request.postDataJSON();
+    const { proxyId, relogin, force } = request.postDataJSON();
     submissions.push(proxyId);
     modes.push(relogin);
+    forces.push(force);
     if (holdBinding) await new Promise(resolve => { releaseBinding = resolve; });
     if (rejected) return route.fulfill({ status: 409, json: { error: "所选代理已不可用，请重新选择" } });
     bound = proxyId;
@@ -361,6 +362,72 @@ async page => {
     await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
     check(errors.length === 0, errors.join("; "));
+  });
+  await test('force-bypasses-cap-and-both-cooldowns-but-retains-hard-gates', async () => {
+    const originals = structuredClone(nodes), previousBound = bound;
+    try {
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      nodes.push(...[
+        { id: 90, name: 'Full cooling', bindingLimitReached: true, reuseCooldown: { paused: true } },
+        { id: 91, name: 'Usage cooling', iproyal: { gb_balance: 5, usageCooldownPaused: true, autoAllocationPaused: true, balanceAllocationPaused: false } },
+        { id: 92, name: 'Force expired', expiresAt: '2020-01-01T00:00:00Z' },
+        { id: 93, name: 'Force empty', iproyal: { gb_balance: 0 } },
+        { id: 94, name: 'Force disabled', status: 'inactive' },
+        { id: 95, name: 'Force paused', allocationPaused: true },
+      ].map(patch => ({ ...originals[0], ipAddress: `192.0.2.${patch.id}`, maxAccountsPerIp: 1,
+        accountCount: 2, availableForBinding: false, availableForForcedBinding: true, ...patch })));
+      await entry.click();
+      const force = dialog.getByRole('checkbox', { name: /强制指定 IP/ });
+      const cooling = dialog.getByRole('radio', { name: /Full cooling/ });
+      check(!await force.isChecked() && await cooling.isDisabled(), 'force must be explicit and initially off');
+      await force.check(); check(await cooling.isEnabled(), 'force did not unlock full cooling node'); await cooling.check();
+      check(await dialog.getByRole('radio', { name: /Usage cooling/ }).isEnabled(), 'usage cooldown remains blocked');
+      for (const name of ['Force expired', 'Force empty', 'Force disabled', 'Force paused']) check(await dialog.getByRole('radio', { name: new RegExp(name) }).isDisabled(), 'force bypassed hard gate: ' + name);
+      await force.uncheck(); check(!await cooling.isChecked() && await cooling.isDisabled(), 'turning force off kept a blocked selection');
+      await force.check(); await cooling.check();
+      await page.screenshot({ path: evidence + '/force-binding-desktop.png' });
+      await dialog.getByRole('button', { name: '仅切换绑定 IP', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+      check(submissions.at(-1) === 90 && forces.at(-1) === true && modes.at(-1) === false, 'binding-only force request mismatch');
+      await entry.click(); check(!await dialog.getByRole('checkbox', { name: /强制指定 IP/ }).isChecked(), 'force persisted across dialogs');
+      await dialog.getByRole('checkbox', { name: /强制指定 IP/ }).check();
+      await dialog.getByRole('radio', { name: /Usage cooling/ }).check();
+      await page.setViewportSize({ width: 375, height: 812 });
+      check(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'force controls overflow on mobile');
+      await page.screenshot({ path: evidence + '/force-binding-mobile.png' });
+      await dialog.getByRole('button', { name: '切换并重新登录', exact: true }).click(); await dialog.waitFor({ state: 'hidden' });
+      check(submissions.at(-1) === 91 && forces.at(-1) === true && modes.at(-1) === true, 'relogin force request mismatch');
+    } finally {
+      if (await dialog.isVisible()) await dialog.getByRole('button', { name: '取消', exact: true }).click();
+      nodes.splice(0, nodes.length, ...originals); bound = previousBound;
+    }
+  });
+  await test('IP-binding-limit-settings-save-reopen-and-responsive-layout', async () => {
+    await page.unroute('**/api/account-proxy-settings');
+    let saved = { mode: 'sub2api', proxyUrl: '', allowDirectFallback: false, maxAccountsPerIp: 1 }, payload;
+    await page.route('**/api/account-proxy-settings', route => {
+      if (route.request().method() === 'POST') { payload = route.request().postDataJSON(); saved = { ...saved, ...payload }; }
+      return route.fulfill({ json: { settings: saved } });
+    });
+    await page.setViewportSize({ width: 1440, height: 1000 }); await page.reload();
+    await page.locator('tbody .job-row').first().waitFor();
+    check(await page.title() && new URL(page.url()).hostname === '127.0.0.1', 'wrong page identity');
+    check(await page.locator('tbody .job-row').count() > 0 && await page.locator('vite-error-overlay').count() === 0, 'blank page or framework overlay');
+    const open = () => page.getByRole('region', { name: '代理 IP 配置', exact: true }).getByRole('button', { name: '配置', exact: true }).click();
+    const settingsDialog = page.getByRole('dialog', { name: '代理 IP 配置与检测', exact: true });
+    await open(); const input = settingsDialog.getByRole('spinbutton', { name: '单个 IP 绑定账号上限', exact: true });
+    check(await input.inputValue() === '1', 'default limit missing'); await input.fill('3');
+    const response = page.waitForResponse(r => r.url().endsWith('/api/account-proxy-settings') && r.request().method() === 'POST');
+    await settingsDialog.getByRole('button', { name: '保存代理配置', exact: true }).click(); await response;
+    check(payload.maxAccountsPerIp === 3, 'limit was not sent as integer');
+    await settingsDialog.getByRole('button', { name: '保存代理配置', exact: true }).waitFor({ state: 'visible' });
+    await settingsDialog.getByRole('button', { name: '关闭代理 IP 配置', exact: true }).click();
+    await open(); check(await input.inputValue() === '3', 'saved limit lost on reopen');
+    await input.scrollIntoViewIfNeeded(); await page.screenshot({ path: evidence + '/binding-limit-desktop.png' });
+    await page.setViewportSize({ width: 375, height: 812 }); await input.scrollIntoViewIfNeeded();
+    check(await settingsDialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'settings overflow on mobile');
+    await page.screenshot({ path: evidence + '/binding-limit-mobile.png' });
+    await settingsDialog.getByRole('button', { name: '关闭代理 IP 配置', exact: true }).click();
+    check(errors.length === 0, errors.join('; '));
   });
   return { passed: results.filter(result => result.passed).length, total: results.length, results };
 }

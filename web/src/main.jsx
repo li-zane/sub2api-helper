@@ -166,7 +166,7 @@ function App() {
   const {
     taskSettings, taskDialogSettings, taskSettingsOpening, openTaskSettings, closeTaskSettings, saveTaskSettings,
     stampRead, acceptTaskSettings, saveFingerprintSettings, runtimeApply, runtimeRetrying, retryRuntime,
-    accountProxyUrl, accountProxyMode, allowDirectFallback,
+    accountProxyUrl, accountProxyMode, allowDirectFallback, maxAccountsPerIp,
     proxySettingsLoaded, proxySettingsDirty, proxySettingsSaving: savingProxySettings,
     proxySettingsError, setProxySettingsError, editProxy, saveAccountProxySettings,
   } = useConsoleSettings({ token, onError: setError });
@@ -232,7 +232,7 @@ function App() {
   const proxyDialogRequest = useCallback((url, options) => apiFetch(token, url, options), [token]);
   const loadBoundIpOptions = useCallback(async signal => {
     const data = await proxyDialogRequest("/api/sub2api/options", { method: "POST", body: JSON.stringify({ includeInactiveProxies: true }), signal });
-    return { groups: proxyDistributionByIp(data.proxies || []), directCount: data.directAccountCount };
+    return { groups: proxyDistributionByIp((data.proxies || []).map(proxy => ({ ...proxy, accountCount: proxy.bindingAccountCount ?? proxy.accountCount }))), directCount: data.directAccountCount };
   }, [proxyDialogRequest]);
   const [planTypeMapping, setPlanTypeMapping] = useState(readPlanTypeMapping);
   const [planTypeMappingOpen, setPlanTypeMappingOpen] = useState(false);
@@ -343,7 +343,7 @@ function App() {
     void refresh();
     const timer = window.setInterval(refresh, proxySettingsOpen ? 3000 : 30_000);
     return () => { stopped = true; window.clearInterval(timer); };
-  }, [token, accountProxyMode, sub2apiSettings, proxySettingsOpen, taskSettings?.proxyReuseCooldown?.enabled, taskSettings?.proxyReuseCooldown?.days, taskSettings?.proxyReuseCooldown?.degradedExtraDays]);
+  }, [token, accountProxyMode, sub2apiSettings, proxySettingsOpen, taskSettings?.maxAccountsPerIp, taskSettings?.proxyReuseCooldown?.enabled, taskSettings?.proxyReuseCooldown?.days, taskSettings?.proxyReuseCooldown?.degradedExtraDays]);
 
   useEffect(() => {
     if (!token || !proxySettingsOpen) return undefined;
@@ -2460,6 +2460,13 @@ function App() {
 
               {["sub2api", "plan"].includes(accountProxyMode) && (
                 <div className="proxy-sub2api-section">
+                  <label className="proxy-binding-limit">
+                    <span className="proxy-field-title">单个 IP 绑定账号上限</span>
+                    <input className="proxy-text-input" type="number" min="1" step="1" required aria-label="单个 IP 绑定账号上限"
+                      value={maxAccountsPerIp} disabled={!proxySettingsLoaded || proxySettingsSaving}
+                      onChange={event => editProxy('maxAccountsPerIp', event.target.value)} />
+                    <small>同一出口 IP 的所有节点共用上限；自动优先分配给绑定账号最少的 IP。降低上限后，已有绑定保留。</small>
+                  </label>
                   <div className="proxy-sub2api-header">
                     <span className={`provider-ready ${accountProxyDistribution.length ? "" : "incomplete"}`}>
                       <span className={`proxy-status-dot ${accountProxyDistribution.length ? "ready" : "incomplete"}`} />

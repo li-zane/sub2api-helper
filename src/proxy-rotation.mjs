@@ -7,7 +7,7 @@ export function rotationCityKey(location) {
   return city && country ? JSON.stringify([country, clean(location?.region), city]) : null;
 }
 
-export function rankRotationExits({ proxies, currentIps, occupiedIps, activity, ipOf, available, currentCities, cityOf }) {
+export function rankRotationExits({ proxies, currentIps, occupiedIps, bindingCounts, activity, ipOf, available, currentCities, cityOf }) {
   // The caller supplies confirmed locations. Unknown or conflicting current
   // locations cannot establish a same-city destination.
   if (currentCities && (currentCities.size !== 1 || currentCities.has(null))) return [];
@@ -19,7 +19,8 @@ export function rankRotationExits({ proxies, currentIps, occupiedIps, activity, 
     if (!exits.has(ip) || proxy.id < exits.get(ip).id) exits.set(ip, proxy);
   }
   const time = ip => Date.parse(activity.get(ip)?.lastRequestAt) || 0;
-  return [...exits].sort(([a], [b]) => Number(occupiedIps.has(a)) - Number(occupiedIps.has(b))
+  const count = ip => bindingCounts ? bindingCounts.get(ip) || 0 : Number(occupiedIps.has(ip));
+  return [...exits].sort(([a], [b]) => count(a) - count(b)
     || (activity.get(a)?.historicalAccountCount || 0) - (activity.get(b)?.historicalAccountCount || 0)
     || time(a) - time(b) || a.localeCompare(b)).map(([, proxy]) => proxy);
 }

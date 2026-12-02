@@ -116,7 +116,7 @@ process.disconnect(); process.stdin.destroy();
   await start();
   assert.equal((await post("/api/task-settings", { accountProxyMode: "plan" })).status, 409);
   await settings();
-  assert.equal((await post("/api/task-settings", { accountProxyMode: "plan", codexAuthMode: authMode })).status, 200);
+  assert.equal((await post("/api/task-settings", { accountProxyMode: "plan", codexAuthMode: authMode, maxAccountsPerIp: 100 })).status, 200);
   const unconfigured = (await post("/api/jobs", { email: "unconfigured@example.test" })).body.job;
   await waitFor(async () => (await job(unconfigured.id)).status === "failed");
   assert.match((await job(unconfigured.id)).lastError, /动态代理/);

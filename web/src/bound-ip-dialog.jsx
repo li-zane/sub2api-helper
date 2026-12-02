@@ -4,7 +4,7 @@ import { AccessibleDialog } from "./accessible-dialog.jsx";
 import { displayDateTime } from "./display-time.mjs";
 import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { proxyMatches } from './proxy-search.mjs';
-import { PROXY_ALLOCATION_FILTERS, proxyAllocatable, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
+import { PROXY_ALLOCATION_FILTERS, proxyAllocatable, proxyManuallyBindable, proxyMatchesAllocationFilter } from './proxy-availability.mjs';
 import { deferredDialog } from './deferred-dialog.jsx';
 import "./bound-ip-dialog.css";
 
@@ -20,6 +20,7 @@ function BoundIpSummary({ node, catalogState = 'loaded' }) {
     if (proxyMatchesAllocationFilter(node, 'expired')) states.push(['已过期', 'danger']);
     if (proxyMatchesAllocationFilter(node, 'cooldown')) states.push(['分配冷却中', 'warning']);
     if (node.allocationPaused) states.push(['手动暂停分配', 'muted']);
+    if (node.bindingLimitReached) states.push(['已达绑定上限', 'warning']);
     if (['inactive', 'disabled'].includes(node.status)) states.push(['已停用', 'muted']);
     if (!states.length) states.push([node.status === 'active' ? '暂不可分配' : '状态待确认', 'muted']);
   }
@@ -52,6 +53,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
   const [writeError, setWriteError] = useState("");
   const [reload, setReload] = useState(0);
   const [target, setTarget] = useState(null);
+  const [force, setForce] = useState(false);
   const [busy, setBusy] = useState(null);
   const [query, setQuery] = useState('');
   const [allocationFilter, setAllocationFilter] = useState('all');
@@ -94,7 +96,7 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
     setWriteError("");
     try {
       const result = await request(`/api/jobs/${encodeURIComponent(job.id)}/proxy-binding`, {
-        method: "POST", body: JSON.stringify({ proxyId: target, relogin }),
+        method: "POST", body: JSON.stringify({ proxyId: target, relogin, force }),
       });
       onStarted(result.job, { relogin });
     } catch (error) {
@@ -119,6 +121,11 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
         <button type="button" className="secondary-button" onClick={() => setReload(value => value + 1)}>重新读取</button>
       </div> : !options && <p className="bound-ip-notice" role="status">正在读取 IP 和绑定数量…</p>}
       {options && <form id={formId} onSubmit={submit}>
+        <label className="bound-ip-notice">
+          <input type="checkbox" checked={force} disabled={Boolean(busy)}
+            onChange={event => { setForce(event.target.checked); setTarget(null); }} />强制指定 IP（忽略绑定上限和 IP 冷却）
+        </label>
+        <p className="bound-ip-notice">已到期、用量耗尽或暂停分配的 IP 仍不可选。</p>
         <label className="bound-ip-search">查找代理
           <input type="search" aria-label="搜索可绑定代理" placeholder="IP、名称或城市" value={query} onChange={event => setQuery(event.target.value)} />
         </label>
@@ -132,12 +139,12 @@ export function BoundIpDialog({ job, loadOptions, request, blockedReason, onClos
           <legend className="sr-only">目标绑定</legend>
           {visibleGroups.map(group => <div className="bound-ip-option-group" key={group.ipAddress}>
             <div className="bound-ip-option-heading">
-              <strong>{group.ipAddress}</strong><span>已绑定 {group.accountCount} 个账号</span>
+              <strong>{group.ipAddress}</strong><span>已绑定 {group.accountCount} 个账号{group.nodes[0]?.maxAccountsPerIp ? ` / 上限 ${group.nodes[0].maxAccountsPerIp}` : ''}</span>
             </div>
             <span className="bound-ip-location">{[...new Set(group.nodes.map(node => node.city).filter(Boolean))].join(' / ') || '城市待检测'}</span>
             {group.nodes.map(node => <div className="bound-ip-node" key={node.id}>
             <label className="bound-ip-option">
-              <input type="radio" name={formId} value={node.id} disabled={isCurrent(Number(node.id)) || !proxyAllocatable(node)}
+              <input type="radio" name={formId} value={node.id} disabled={isCurrent(Number(node.id)) || !proxyManuallyBindable(node, force)}
                 checked={target === Number(node.id)} onChange={() => setTarget(Number(node.id))} />
               <span>{node.name} · {String(node.protocol).toUpperCase()}</span>
               {currentIds.has(Number(node.id)) && <small>当前绑定</small>}

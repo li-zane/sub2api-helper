@@ -56,7 +56,7 @@ if (/^(blocked|fallback)@/.test(email) && proxy) {
     console.log('proxy settings API=404; server settings have no global proxy or fallback switch');
   } else {
     assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).settings, { proxyUrl: "", allowDirectFallback: false, mode: "global" });
+    assert.deepEqual((await response.json()).settings, { proxyUrl: "", allowDirectFallback: false, mode: "global", maxAccountsPerIp: 1 });
     assert.equal((await fetch(`${base}/api/account-proxy-settings`)).status, 403);
     assert.equal((await request("/api/account-proxy-settings", { proxyUrl: "invalid", allowDirectFallback: false })).status, 400);
     assert.equal((await request("/api/account-proxy-settings", { proxyUrl: proxy, allowDirectFallback: "false" })).status, 400);
@@ -75,7 +75,7 @@ if (/^(blocked|fallback)@/.test(email) && proxy) {
     assert.equal(Object.hasOwn(bootstrap.taskSettings, "proxyUrl"), false, "unauthenticated bootstrap must not expose proxy credentials");
     await stop();
     await start();
-    assert.deepEqual((await (await fetch(`${base}/api/account-proxy-settings`, { headers })).json()).settings, { proxyUrl: proxy, allowDirectFallback: false, mode: "global" });
+    assert.deepEqual((await (await fetch(`${base}/api/account-proxy-settings`, { headers })).json()).settings, { proxyUrl: proxy, allowDirectFallback: false, mode: "global", maxAccountsPerIp: 1 });
     const created = await request("/api/jobs", { email: "new@example.com", proxyUrl: "" });
     assert.equal(created.status, 201);
     await waitFor(async () => (await records()).some(r => r.email === "new@example.com" && r.proxy === proxy));

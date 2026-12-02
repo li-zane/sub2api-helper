@@ -49,6 +49,10 @@ try {
   testSettings = create();
   await testSettings.load();
   assert.equal(testSettings.current.maxActiveJobs, 7);
+  assert.equal(testSettings.publicProxySettings().maxAccountsPerIp, 1);
+  for (const maxAccountsPerIp of [0, -1, 1.5, '2', null, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(testSettings.save({ maxAccountsPerIp }), { status: 400 });
+  }
   assert.equal(Object.hasOwn(testSettings.publicSettings(false), "proxyUrl"), false);
   assert.equal(testSettings.publicSettings().proxyRotation.enabled, false);
   await assert.rejects(testSettings.save({ proxyRotation: { intervalMinutes: 0 } }), { status: 400 });
@@ -112,6 +116,9 @@ try {
   await assert.rejects(reloaded.save({proxyReuseCooldown:{days:-1}}), {status:400});
   const reuseReloaded=create(); await reuseReloaded.load();
   assert.deepEqual(reuseReloaded.publicSettings().proxyReuseCooldown,{enabled:true,days:7,degradedExtraDays:5});
+  await reuseReloaded.save({ maxAccountsPerIp: 3 });
+  const bindingReloaded = create(); await bindingReloaded.load();
+  assert.equal(bindingReloaded.publicProxySettings().maxAccountsPerIp, 3);
   console.log("CONSOLE_SETTINGS_SERVICE_PASS serialized patches; proxy ordering; private projection; write and linked-save rollback; retry; shutdown drain; legacy reload");
 } finally {
   await fs.rm(root, { recursive: true, force: true });

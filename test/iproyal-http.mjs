@@ -67,6 +67,7 @@ try {
   assert.deepEqual(await api('/api/iproyal/test-connection', 'POST'), { ipCount: 3, orderCount: 1, bandwidthChecked: true });
   assert.equal(writes.length, 0);
   await api('/api/sub2api/settings', 'POST', { config: { baseUrl: `http://127.0.0.1:${remote.address().port}`, adminApiKey: 'fixture' } });
+  await api('/api/task-settings', 'POST', { maxAccountsPerIp: 100 });
   await api(route, 'PUT', { enabled: true });
   await settled();
   assert.deepEqual(writes, [{ expires_at: 1798761600 }, { name: '8123-1' }]);
@@ -83,7 +84,7 @@ try {
   assert.equal(savedIp.ipAddedAt, observed.ipAddedAt);
   assert.equal(savedIp.historicalAccountCount, 1, 'pool and local account bindings are deduplicated');
   assert.equal((await listing()).proxies[0].name, '8123-1');
-  assert.equal((await listing()).proxies[0].availableForBinding, true);
+  assert.equal((await listing()).proxies[0].availableForBinding, false, 'zero balance is unavailable even with automatic pause disabled');
   await api(policy, 'PUT', { allocationPaused: true, ipCostCny: 1 });
   await api(route, 'PUT', { intervalMinutes: 13, autoPause: true, thresholdGbPerIp: 10, syncCost: true, usdToCny: 7 });
   await settled();

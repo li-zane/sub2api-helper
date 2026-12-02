@@ -29,6 +29,34 @@ dialog.batch-dialog.proxy-settings-dialog {
   align-items: stretch;
 }
 
+.proxy-binding-limit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 120px;
+  align-items: center;
+  gap: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.proxy-binding-limit input {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.proxy-binding-limit input:focus-visible { outline: 2px solid #1677ff; outline-offset: 2px; }
+.proxy-binding-limit small {
+  grid-column: 1 / -1;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.6;
+}
+
 /* Search Toolbar (sticky inside scrolling dialog for long proxy lists) */
 .proxy-inventory-toolbar {
   grid-column: 1 / -1;

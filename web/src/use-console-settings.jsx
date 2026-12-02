@@ -8,6 +8,7 @@ const FINGERPRINT_URL = "/api/model-fingerprint/settings";
 const mode = value => ["plan", "sub2api"].includes(value) ? value : "global";
 const readProxy = value => ({
   proxyUrl: value.proxyUrl || "", allowDirectFallback: value.allowDirectFallback === true, mode: mode(value.mode),
+  maxAccountsPerIp: value.maxAccountsPerIp ?? 1,
 });
 const post = body => ({ method: "POST", body: JSON.stringify(body) });
 
@@ -145,6 +146,7 @@ export function useConsoleSettings({ token, onError }) {
         const body = {
           proxyUrl: (submitted.proxyUrl?.value ?? base.proxyUrl).trim(),
           allowDirectFallback: submitted.allowDirectFallback?.value ?? base.allowDirectFallback,
+          ...(submitted.maxAccountsPerIp ? { maxAccountsPerIp: Number(submitted.maxAccountsPerIp.value) } : {}),
         };
         const data = await apiFetch(token, PROXY_URL, post(body));
         const { settings } = data;
@@ -158,6 +160,7 @@ export function useConsoleSettings({ token, onError }) {
         if (taskRef.current) publishTask({
           ...taskRef.current, proxyUrl: settings.proxyUrl, allowDirectFallback: settings.allowDirectFallback,
           accountProxyMode: mode(settings.mode),
+          maxAccountsPerIp: settings.maxAccountsPerIp ?? 1,
         });
       });
     } catch (error) { setProxySettingsError(error.message); }
@@ -169,6 +172,7 @@ export function useConsoleSettings({ token, onError }) {
     stampRead, acceptTaskSettings, saveFingerprintSettings, runtimeApply, runtimeRetrying, retryRuntime,
     accountProxyUrl: proxy.draft.proxyUrl?.value ?? proxy.saved.proxyUrl,
     accountProxyMode: proxy.saved.mode,
+    maxAccountsPerIp: proxy.draft.maxAccountsPerIp?.value ?? proxy.saved.maxAccountsPerIp,
     allowDirectFallback: proxy.draft.allowDirectFallback?.value ?? proxy.saved.allowDirectFallback,
     proxySettingsLoaded: proxy.loaded, proxySettingsDirty: Object.keys(proxy.draft).length > 0,
     proxySettingsSaving, proxySettingsError, setProxySettingsError, editProxy, saveAccountProxySettings,

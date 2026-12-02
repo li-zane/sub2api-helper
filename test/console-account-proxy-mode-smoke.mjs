@@ -144,7 +144,7 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
     config: { baseUrl: sub2Url, adminApiKey: "fixture-key", groupIds: [] },
   });
   assert.equal(response.status, 200, JSON.stringify(response.body));
-  response = await post("/api/task-settings", { accountProxyMode: "sub2api" });
+  response = await post("/api/task-settings", { accountProxyMode: "sub2api", maxAccountsPerIp: 100 });
   assert.equal(response.status, 200, JSON.stringify(response.body));
   assert.equal(response.body.settings.accountProxyMode, "sub2api");
   response = await post("/api/task-settings", { codexAuthMode: "sub2api" });
@@ -563,6 +563,17 @@ if (await fs.stat(${JSON.stringify(failLogin)}).then(() => true, () => false)) {
   assert.equal(response.body.job.assignedProxyId,7,'disabling restores candidate without re-login');
   assert.equal((await readTrace()).length,beforeReuseLogins);
   console.log('PROXY_REUSE_HTTP_PASS persisted cooldown; real scheduler skip; existing binding retained; manual rebind blocked; new allocation blocked; disable restores eligibility');
+  assert.equal((await post('/api/task-settings', { proxyReuseCooldown: { enabled: true } })).status, 200);
+  response = await post(bindingRoute, { proxyId: 8, relogin: true, force: true });
+  assert.equal(response.status, 202, JSON.stringify(response.body));
+  await waitFor(async () => { const current = (await page()).jobs.find(job => job.id === target.id);
+    return current.assignedProxyId === 8 && current.status === 'completed' && !current.poolRefreshAction;
+  });
+  assert.equal((await readTrace()).length, beforeReuseLogins + 1, 'forced cooldown switch relogs exactly once');
+  assert.equal(accounts.find(account => account.id === accountId).proxy_id, 8);
+  assert.equal((await post(bindingRoute, { proxyId: 7, relogin: false, force: true })).status, 202);
+  assert.equal((await post('/api/task-settings', { proxyReuseCooldown: { enabled: false } })).status, 200);
+  console.log('FORCED_IP_RELOGIN_PASS cooldown bypass; logout; exactly one login; pool route sync; forced binding-only restore');
 
   // Remote OAuth must also pin a matching global proxy, even when direct fallback is enabled.
   await fs.writeFile(failLogin, "1");

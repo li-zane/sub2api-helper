@@ -801,7 +801,8 @@ try {
     proxies: [{ id: 3, name: "测试代理", protocol: "http", host: "proxy.example", port: 8080, ipAddress: "203.0.113.10", status: "active",
       expiresAt: null, reuseCooldown: { enabled: false, paused: false, lastUsedAt: null, availableAt: null, days: 3, extraDays: 0, degraded: false },
       quality: null, qualityPending: true, detectedIpAddress: null, city: null, region: null, country: null, countryCode: null,
-      allocationPaused: false, ipCostCny: 0, ipAddedAt: null, historicalAccountCount: 0, lastRequestAt: null, accountCount: 0, availableForBinding: true }],
+      allocationPaused: false, ipCostCny: 0, ipAddedAt: null, historicalAccountCount: 0, lastRequestAt: null, accountCount: 0,
+      bindingAccountCount: 0, maxAccountsPerIp: 1, bindingLimitReached: false, availableForBinding: true, availableForForcedBinding: true }],
     directAccountCount: 0,
     directIp: null,
   });

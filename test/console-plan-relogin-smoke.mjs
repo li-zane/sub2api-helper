@@ -123,7 +123,7 @@ process.disconnect(); process.stdin.destroy();
   await new Promise(resolve=>remote.listen(0,"127.0.0.1",resolve));poolBase=`http://127.0.0.1:${remote.address().port}`;
   await new Promise(resolve=>sessionUpstream.listen(0,"127.0.0.1",resolve));sessionBase=`http://127.0.0.1:${sessionUpstream.address().port}`;
   await start();await settings();
-  assert.equal((await post("/api/task-settings",{accountProxyMode:"plan",codexAuthMode:"sub2api",maxActiveJobs:8})).status,200);
+  assert.equal((await post("/api/task-settings",{accountProxyMode:"plan",codexAuthMode:"sub2api",maxActiveJobs:8,maxAccountsPerIp:100})).status,200);
   // No global dynamic proxy: imported known plans must not require it.
   const selected=(await jobs()).filter(j=>known.some(n=>j.email===n+"@example.test"));assert.equal(selected.length,known.length);
   const first=await post("/api/jobs/web-login-batch",{ids:selected.map(j=>j.id)});assert.equal(first.body.started,known.length);

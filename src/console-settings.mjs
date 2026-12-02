@@ -11,6 +11,7 @@ import { normalizeFingerprintSettings } from "./model-fingerprint.mjs";
 import { normalizeCodexAuthMode } from "./sub2api-oauth.mjs";
 import { DEFAULT_PROXY_ROTATION, normalizeProxyRotation } from "../shared/proxy-rotation-settings.mjs";
 import { DEFAULT_PROXY_REUSE_COOLDOWN, normalizeProxyReuseCooldown } from "../shared/proxy-reuse-settings.mjs";
+import { DEFAULT_MAX_ACCOUNTS_PER_IP, normalizeMaxAccountsPerIp } from "../shared/proxy-binding-settings.mjs";
 
 const DEFAULT_MAX_ACTIVE_JOBS = 4;
 const MAX_ACTIVE_JOBS_LIMIT = 20;
@@ -100,6 +101,7 @@ export function createConsoleSettings({
     loginTimeoutMinutes: DEFAULT_LOGIN_TIMEOUT_MINUTES, smsTimeoutMinutes: DEFAULT_SMS_TIMEOUT_MINUTES,
     globalProxyUrl: null, allowDirectFallback: false, accountProxyMode: "global", codexAuthMode: "local",
     accountProxyCooldownMinutes: 60, monitoringSettings: { ...monitoringDefaults },
+    maxAccountsPerIp: DEFAULT_MAX_ACCOUNTS_PER_IP,
     taskAutoActions: Object.create(null), overloadAutoCooldownSettings: { ...DEFAULT_OVERLOAD_COOLDOWN },
     webSessionMonitorSettings: { ...DEFAULT_WEB_SESSION_MONITOR },
     proxyRotation: { ...DEFAULT_PROXY_ROTATION },
@@ -119,7 +121,8 @@ export function createConsoleSettings({
     };
   }
   function publicProxySettings() {
-    return { proxyUrl: current.globalProxyUrl || "", allowDirectFallback: current.allowDirectFallback, mode: current.accountProxyMode };
+    return { proxyUrl: current.globalProxyUrl || "", allowDirectFallback: current.allowDirectFallback, mode: current.accountProxyMode,
+      maxAccountsPerIp: current.maxAccountsPerIp };
   }
   async function load() {
     try {
@@ -136,6 +139,7 @@ export function createConsoleSettings({
         accountProxyMode: PROXY_MODES.includes(saved.accountProxyMode) ? saved.accountProxyMode : "global",
         codexAuthMode: normalizeCodexAuthMode(saved.codexAuthMode),
         accountProxyCooldownMinutes: normalizeCooldownMinutes(saved.accountProxyCooldownMinutes),
+        maxAccountsPerIp: normalizeMaxAccountsPerIp(saved.maxAccountsPerIp),
         overloadAutoCooldownSettings: normalizeOverloadCooldown(saved.overloadAutoCooldown),
         webSessionMonitorSettings: normalizeWebSessionMonitor(saved.webSessionMonitor),
         proxyRotation: normalizeProxyRotation(saved.proxyRotation),
@@ -203,7 +207,6 @@ export function createConsoleSettings({
       if (has("accountProxyMode") && !PROXY_MODES.includes(patch.accountProxyMode)) {
         throw errorWithStatus(400, "代理分配模式无效");
       }
-      const proxyChange = has("accountProxyMode") ? await prepareProxyChange(patch.accountProxyMode) : null;
       normalize("poolPriceMultiplier", normalizePoolPriceMultiplier);
       normalize("displayTimeZone", normalizeDisplayTimeZone);
       normalize("smsTimeoutMinutes", normalizeSmsTimeoutMinutes);
@@ -229,6 +232,9 @@ export function createConsoleSettings({
       normalize("allowDirectFallback", value => value === true);
       if (has("accountProxyMode")) next.accountProxyMode = patch.accountProxyMode;
       normalize("accountProxyCooldownMinutes", normalizeCooldownMinutes);
+      normalize("maxAccountsPerIp", normalizeMaxAccountsPerIp);
+      const proxyChange = has("accountProxyMode")
+        ? await prepareProxyChange(patch.accountProxyMode, { maxAccountsPerIp: next.maxAccountsPerIp }) : null;
       merge("overloadAutoCooldown", "overloadAutoCooldownSettings", normalizeOverloadCooldown, "自动冷却规则格式无效");
       const steps = [...taskRuntimeSteps(previous, next, {
         timeouts: has("loginTimeoutMinutes") || has("smsTimeoutMinutes"),
@@ -292,6 +298,7 @@ export function createConsoleSettingsRoutes({ settings, readJson, sendJson, http
         throw httpError(400, "代理地址必须是字符串，回退开关必须是布尔值");
       }
       await settings.save({ proxyUrl: body.proxyUrl, allowDirectFallback: body.allowDirectFallback,
+        ...(Object.hasOwn(body, "maxAccountsPerIp") ? { maxAccountsPerIp: body.maxAccountsPerIp } : {}),
         ...(Object.hasOwn(body, "mode") ? { accountProxyMode: body.mode } : {}) });
     } else if (req.method !== "GET") throw httpError(405, "Method not allowed");
     sendJson(res, 200, { settings: settings.publicProxySettings(), ...settings.runtimeApplyStatus() });
