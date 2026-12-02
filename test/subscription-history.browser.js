@@ -29,16 +29,18 @@ async (page) => {
     await route.fulfill({ json: { text: 'history@example.test----fixture-password----ABCDEFGHIJKLMNOP' } });
   });
   await page.route(/\/api\/subscription-history\/[a-f0-9]+\/quality(?:\?|$)/, async route => {
-    const before = new URL(route.request().url()).searchParams.get('before');
-    qualityCalls.push(before);
+    const view = new URL(route.request().url()).searchParams.get('view');
+    qualityCalls.push(view);
     check(Boolean(route.request().headers()['x-console-token']), 'quality request lacks console authentication');
     if (qualityFailure) return route.fulfill({ status: 503, json: { error: 'fixture unavailable' } });
-    await route.fulfill({ json: before ? {
-      records: [{ id: 'old', at: '2026-11-02T00:00:00Z', status: 'match', method: null, source: null }], nextBefore: null,
-    } : {
-      records: [{ id: 'latest', at: '2026-11-06T00:00:00Z', status: 'error', method: 'candy', source: 'scheduled' }],
-      nextBefore: '2026-11-06T00:00:00.000Z|9',
-    } });
+    check(view === 'periods', 'drawer requested unbounded observation pages');
+    await route.fulfill({ json: { periods: [
+      { from: fixture.firstSubscribedAt, to: '2026-11-02T00:00:00Z', status: 'unknown', records: [], totalChecks: 0, omittedCount: 0 },
+      ...fixture.quality.timeline.map((event, index) => ({ from: event.at, to: fixture.quality.timeline[index + 1]?.at || null,
+        status: event.status, totalChecks: index === 1 ? 8 : 1, omittedCount: index === 1 ? 4 : 0,
+        records: index === 1 ? [0, 1, 6, 7].map(n => ({ id: `sample-${n}`, at: new Date(Date.parse(event.at) + n * 3600000).toISOString(), status: 'mismatch', method: 'fingerprint', source: 'scheduled' }))
+          : [{ id: `event-${index}`, at: index === 3 ? '2026-11-06T00:00:00Z' : event.at, status: index === 3 ? 'error' : event.status, method: event.method, source: null }] })),
+    ] } });
   });
   await page.reload(); await page.waitForFunction(() => document.querySelectorAll('tr.job-row').length > 0);
   const button = page.getByRole('button', { name: '历史订阅', exact: true });
@@ -73,18 +75,23 @@ async (page) => {
     await page.keyboard.press('Enter');
     const timeline = dialog.getByRole('list', { name: '降智状态时间线' });
     await timeline.waitFor();
-    const transitions = await timeline.locator('strong').allTextContents();
-    check(transitions.join('|') === '确认未降智|观测到降智|观测到恢复|观测到降智', 'timeline lost a transition');
+    check(await timeline.locator('.quality-period').count() === 5, 'timeline lost unknown/confirmed periods');
+    const transitions = await timeline.locator('.quality-period-transition').allTextContents();
+    check(transitions.filter(text => text.includes('后发生降智')).length === 2 && transitions.some(text => text.includes('后恢复不降智')), 'transition times missing');
+    check((await timeline.innerText()).includes('降智 24 小时') && (await timeline.innerText()).includes('不降智 24 小时'), 'period durations missing');
     check(qualityCalls.length === 0, 'summary opened the paginated log eagerly');
     await page.screenshot({ path: evidence + '/subscription-quality-desktop.png' });
-    await dialog.getByRole('button', { name: '查看逐次检测' }).click();
+    await dialog.getByRole('button', { name: '查看区间检测' }).click();
     const retry = dialog.getByRole('button', { name: '重试', exact: true });
     await retry.waitFor(); qualityFailure = false; await retry.click();
-    const log = dialog.getByRole('list', { name: '逐次检测记录' });
+    const log = dialog.locator('.sub-quality-period-details');
     await log.getByText('检测失败', { exact: true }).waitFor();
-    await dialog.getByRole('button', { name: '加载更早记录' }).click();
     await log.getByText('来源未记录', { exact: true }).waitFor();
-    check(qualityCalls.join(',') === ',,2026-11-06T00:00:00.000Z|9', 'retry or pagination cursor was wrong');
+    check(qualityCalls.join(',') === 'periods,periods', 'compact endpoint/retry was wrong');
+    check(await log.locator('.quality-check-card').count() === 7, 'boundary sample count incorrect');
+    await log.getByText('中间省略 4 次检测', { exact: false }).waitFor();
+    check(await dialog.getByRole('button', { name: '加载更早记录' }).count() === 0, 'full-history pager still visible');
+    await page.screenshot({ path: evidence + '/subscription-quality-samples-desktop.png' });
     check(await trigger.getAttribute('aria-expanded') === 'true', 'inconclusive round changed the summary');
     await page.setViewportSize({ width: 320, height: 820 });
     const region = dialog.getByRole('region', { name: '降智状态变化' });
@@ -92,11 +99,25 @@ async (page) => {
     check(fits, 'quality drawer clips at 320px');
     await region.scrollIntoViewIfNeeded();
     await page.screenshot({ path: evidence + '/subscription-quality-mobile.png' });
-    await dialog.getByRole('button', { name: '收起逐次检测' }).focus();
+    const sampled = log.locator('.quality-period.is-mismatch').first();
+    await sampled.screenshot({ path: evidence + '/subscription-period-samples-mobile.png' });
+    await dialog.getByRole('button', { name: '收起区间检测' }).focus();
     await page.keyboard.press('Escape');
     await timeline.waitFor({ state: 'detached' });
     check(await trigger.evaluate(node => document.activeElement === node), 'drawer did not return keyboard focus');
     await page.setViewportSize({ width: 1440, height: 1000 });
+  });
+  await test('open-interval-samples-refresh-after-a-new-check', async () => {
+    const trigger = dialog.getByRole('button', { name: `${fixture.email} 降智历史 降智`, exact: true });
+    await trigger.click(); await dialog.getByRole('button', { name: '查看区间检测', exact: true }).click();
+    await dialog.locator('.quality-check-card').first().waitFor();
+    const before = qualityCalls.length;
+    records = [{ ...fixture, quality: { ...fixture.quality, lastCheckedAt: '2026-11-06T01:00:00Z' } }];
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await dialog.getByText('最近检测 2026/11/06 09:00:00', { exact: false }).waitFor();
+    await page.waitForTimeout(250);
+    check(qualityCalls.length > before, 'new observation did not refresh interval boundaries/samples');
+    await dialog.getByRole('button', { name: '收起降智历史', exact: true }).click();
   });
   await test('copy-email-and-latest-credentials-on-demand', async () => {
     await dialog.getByRole('button', { name: `复制邮箱 ${fixture.email}`, exact: true }).click();

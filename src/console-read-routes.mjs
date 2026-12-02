@@ -16,7 +16,7 @@ function pageNumber(value) {
 export function createConsoleReadRoutes({
   readJson, sendJson, httpError, queryJobs, normalizeEmailFilter,
   syncCompletedOutputs, ensureSubscriptionHistoryFresh, subscriptionHistory,
-  getPriceMultiplier, qualityFor, qualityPageFor, maxBatchJobs,
+  getPriceMultiplier, qualityFor, qualityPageFor, qualityPeriodsFor, maxBatchJobs,
 }) {
   return async function handleReadRoute(req, res, url) {
     const { pathname, searchParams } = url;
@@ -63,6 +63,10 @@ export function createConsoleReadRoutes({
     if (subscriptionQuality) {
       const email = subscriptionHistory.emailForId(subscriptionQuality[1]);
       if (!email) throw httpError(404, "历史订阅账号不存在");
+      if (searchParams.get("view") === "periods") {
+        sendJson(res, 200, qualityPeriodsFor(email, subscriptionHistory.joinedAtForId(subscriptionQuality[1])));
+        return true;
+      }
       sendJson(res, 200, qualityPageFor(email, searchParams.get("before")));
       return true;
     }

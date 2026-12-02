@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import './quality-period-samples.mjs';
 import { qualityPeriods } from '../web/src/quality-periods.mjs';
 const joined = '2026-01-01T00:00:00.000Z';
 const events = Array.from({ length: 12 }, (_, i) => ({

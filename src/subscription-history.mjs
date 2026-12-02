@@ -167,5 +167,9 @@ export class SubscriptionHistory {
   emailForId(id) {
     return [...this.records.values()].find(record => record.id === id)?.email ?? null;
   }
+  joinedAtForId(id) {
+    const record = [...this.records.values()].find(record => record.id === id);
+    return record?.accountAddedAt || record?.firstSubscribedAt || null;
+  }
   flush() { return this.writes; }
 }

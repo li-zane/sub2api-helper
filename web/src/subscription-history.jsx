@@ -7,6 +7,8 @@ import { compactDateTime, displayDateTime } from "./display-time.mjs";
 import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { accountProfitCents, formatAccountCost, formatCnyCents } from "./account-pricing.mjs";
 import { shareJobList } from "./polling-snapshot.mjs";
+import { QualityPeriodList } from "./fingerprint-quality-timeline.jsx";
+import { qualityPeriods } from "./quality-periods.mjs";
 import "./subscription-history.css";
 
 const REFRESH_INTERVAL_MS = 5_000;
@@ -63,36 +65,29 @@ export function parseProfitCents(profitCents, userCostUsd, poolPriceMultiplier, 
 }
 
 const QUALITY_LABELS = { normal: "未降智", degraded: "降智", recovered: "已恢复" };
-const CHECK_LABELS = { match: "未降智", mismatch: "降智", unknown: "结果未确认", error: "检测失败" };
-const CHECK_METHODS = { fingerprint: "指纹", candy: "糖果题", regex: "前置正则" };
-const CHECK_SOURCES = { manual: "手动", scheduled: "定时", import: "导入后", overload_resume: "过载手动恢复后" };
 
 function qualityLabel(quality) {
   return QUALITY_LABELS[quality?.kind] || (quality?.lastCheckedAt ? "尚无确认状态" : "未检测");
 }
 
-function QualityCheckLog({ recordId, request }) {
-  const [records, setRecords] = useState([]);
-  const [nextBefore, setNextBefore] = useState(null);
+function QualityCheckLog({ recordId, revision, request, fallbackPeriods }) {
+  const [periods, setPeriods] = useState(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(null);
   const inFlight = useRef(null);
 
-  const read = useCallback(async (before) => {
+  const read = useCallback(async () => {
     if (inFlight.current) return;
     const controller = new AbortController();
     inFlight.current = controller;
     setLoading(true);
     setFailed(null);
     try {
-      const base = `/api/subscription-history/${encodeURIComponent(recordId)}/quality`;
-      const url = before ? `${base}?before=${encodeURIComponent(before)}` : base;
-      const data = await request(url, { signal: controller.signal });
+      const data = await request(`/api/subscription-history/${encodeURIComponent(recordId)}/quality?view=periods`, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      setRecords(previous => before ? [...previous, ...data.records] : data.records);
-      setNextBefore(data.nextBefore);
+      setPeriods(data.periods);
     } catch {
-      if (!controller.signal.aborted) setFailed({ before });
+      if (!controller.signal.aborted) setFailed(true);
     } finally {
       if (inFlight.current === controller) {
         inFlight.current = null;
@@ -102,34 +97,21 @@ function QualityCheckLog({ recordId, request }) {
   }, [recordId, request]);
 
   useEffect(() => {
-    void read(null);
+    void read();
     return () => {
       inFlight.current?.abort();
       inFlight.current = null;
     };
-  }, [read]);
+  }, [read, revision]);
 
   return (
-    <div className="sub-quality-logs" aria-busy={loading}>
-      {records.length > 0 && (
-        <ul aria-label="逐次检测记录">
-          {records.map(record => (
-            <li key={record.id}>
-              <span className={`sub-quality-verdict is-${record.status}`}>{CHECK_LABELS[record.status]}</span>
-              <time dateTime={record.at}>{displayDateTime(record.at)}</time>
-              <span>{[CHECK_METHODS[record.method], CHECK_SOURCES[record.source]].filter(Boolean).join(" · ") || "来源未记录"}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+    <div className="sub-quality-period-details" aria-busy={loading}>
+      <QualityPeriodList periods={periods || fallbackPeriods} label="降智状态时间线" showChecks={Boolean(periods)} />
       {loading && <span role="status">正在读取检测记录…</span>}
       {failed && (
-        <div role="alert">读取检测记录失败 <button type="button" className="sub-quality-link" onClick={() => void read(failed.before)}>重试</button></div>
+        <div role="alert">读取区间检测记录失败 <button type="button" className="sub-quality-link" onClick={() => void read()}>重试</button></div>
       )}
-      {!loading && !failed && !records.length && <p>暂无逐次检测记录</p>}
-      {!loading && !failed && nextBefore && (
-        <button type="button" className="sub-quality-link" onClick={() => void read(nextBefore)}>加载更早记录</button>
-      )}
+      {!loading && !failed && !periods?.length && <p>暂无检测区间</p>}
     </div>
   );
 }
@@ -138,6 +120,7 @@ function QualityDrawer({ id, record, request, onClose }) {
   const [showChecks, setShowChecks] = useState(false);
   const quality = record.quality;
   const timeline = quality?.timeline || [];
+  const periods = qualityPeriods(timeline, quality?.joinedAt || record.accountAddedAt || record.firstSubscribedAt);
   const heading = `${id}-title`;
   return (
     <section id={id} className="sub-quality-drawer" aria-labelledby={heading}>
@@ -146,33 +129,15 @@ function QualityDrawer({ id, record, request, onClose }) {
         <button type="button" className="sub-quality-link" onClick={onClose}>收起降智历史</button>
       </div>
       {quality?.lastCheckedAt && <p className="sub-quality-meta">最近检测 <time dateTime={quality.lastCheckedAt}>{displayDateTime(quality.lastCheckedAt)}</time></p>}
-      {timeline.length ? (
-        <ol className="sub-quality-timeline" aria-label="降智状态时间线">
-          {timeline.map((event, index) => {
-            const label = event.status === "mismatch" ? "观测到降智" : event.previousStatus === "mismatch" ? "观测到恢复" : "确认未降智";
-            const prior = timeline[index - 1];
-            const minutes = event.previousStatus === "mismatch" && prior
-              ? Math.floor((Date.parse(event.at) - Date.parse(prior.at)) / 60_000) : null;
-            const interval = minutes === null ? null : minutes < 1 ? "不足 1 分钟" :
-              minutes < 60 ? `${minutes} 分钟` : `${(minutes / 60).toFixed(1)} 小时`;
-            return (
-              <li key={`${event.at}:${index}`} className={`is-${event.status}${event.method ? "" : " is-legacy"}`}>
-                <strong>{label}</strong>
-                <time dateTime={event.at}>{displayDateTime(event.at)}</time>
-                {(event.method || interval) && (
-                  <span>{[CHECK_METHODS[event.method], interval && `距本段首次观测到降智 ${interval}`].filter(Boolean).join(" · ")}</span>
-                )}
-              </li>
-            );
-          })}
-        </ol>
-      ) : <p className="sub-quality-meta">暂无确认的降智状态</p>}
-      {timeline.some(event => !event.method) && <p className="sub-quality-meta">较早记录可能只保留状态变化</p>}
+      <p className="sub-quality-meta">按首次观测划分状态区间，异常或未确认结果不代表恢复。每段仅展示开头、结尾各两次，重叠记录只显示一次。</p>
       <button type="button" className="sub-quality-link" aria-expanded={showChecks}
         aria-controls={showChecks ? `${id}-checks` : undefined} onClick={() => setShowChecks(value => !value)}>
-        {showChecks ? "收起逐次检测" : "查看逐次检测"}
+        {showChecks ? "收起区间检测" : "查看区间检测"}
       </button>
-      {showChecks && <div id={`${id}-checks`}><QualityCheckLog recordId={record.id} request={request} /></div>}
+      {showChecks ? <div id={`${id}-checks`}><QualityCheckLog key={record.id} recordId={record.id} request={request}
+        revision={`${quality?.lastCheckedAt}:${JSON.stringify(timeline)}`} fallbackPeriods={periods} /></div>
+        : periods.length ? <QualityPeriodList periods={periods} label="降智状态时间线" /> : <p className="sub-quality-meta">暂无确认的降智状态</p>}
+      {timeline.some(event => !event.method) && <p className="sub-quality-meta">较早记录可能只保留状态变化，缺少的检测记录不补写。</p>}
     </section>
   );
 }

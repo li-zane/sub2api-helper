@@ -2274,6 +2274,7 @@ export function createConsoleApp(options = {}) {
     syncCompletedOutputs, ensureSubscriptionHistoryFresh, subscriptionHistory,
     qualityFor:(email,joined)=>book.quality(email,findJobByEmail(email)?.createdAt || joined),
     qualityPageFor: (email, before) => book.qualityPage(email, before),
+    qualityPeriodsFor: (email, joined) => book.qualityPeriods(email, findJobByEmail(email)?.createdAt || joined),
     getPriceMultiplier: () => consoleSettings.current.poolPriceMultiplier, maxBatchJobs: MAX_BATCH_JOBS,
   });
 

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync } from "node:fs";
 import { ProxyActivity } from "./proxy-activity.mjs";
+import { summarizeQualityPeriods } from "../shared/quality-periods.mjs";
 import {
   normalizeAccountCost,
   accountProfitCents,
@@ -213,6 +214,14 @@ export class OperationsBook {
     };
   }
 
+  qualityPeriods(account, joined) {
+    const observedAt = this.now();
+    const rows = this.db.prepare(
+      "SELECT id, at, status, method, source FROM quality_observations WHERE account=? AND at<=? ORDER BY at, rowid",
+    ).iterate(account.toLowerCase(), new Date(observedAt).toISOString());
+    return { periods: summarizeQualityPeriods(rows, joined, observedAt), observedAt: new Date(observedAt).toISOString() };
+  }
+
   quality(account, joined) {
     const key = account.toLowerCase();
     let summary = this.qualitySummaries.get(key);
@@ -230,6 +239,7 @@ export class OperationsBook {
       summary = { timeline, currentStatus: timeline.at(-1)?.status ?? null, lastCheckedAt };
       this.qualitySummaries.set(key, summary);
     }
+    summary = { ...summary, joinedAt: iso(joined) };
     const last = summary.timeline.at(-1), prev = summary.timeline.at(-2);
     if (!last) return { ...summary, kind: "unknown" };
     const elapsed = (a, b) =>

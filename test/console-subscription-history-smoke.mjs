@@ -38,6 +38,10 @@ try {
   book.recordQuality("history-1@example.test", "2026-11-03T00:00:00Z", "mismatch", { id: "b", method: "candy", source: "scheduled" });
   for (let i = 0; i < 10; i++) book.recordQuality("history-2@example.test", new Date(Date.UTC(2026, 10, i + 2)).toISOString(),
     i % 2 ? "mismatch" : "match", { id: `free-${i}`, method: "fingerprint" });
+  for (const [day, count, status] of [[2, 12, 'match'], [3, 6, 'mismatch'], [4, 3, 'match']]) {
+    for (let i = 0; i < count; i++) book.recordQuality('history-3@example.test', new Date(Date.UTC(2026, 10, day, i)).toISOString(),
+      day === 2 && i === 6 ? 'error' : status, { id: `${day}-${i}`, method: 'candy', source: 'scheduled' });
+  }
   book.close();
   await fs.writeFile(path.join(temp, "model-fingerprint.json"), JSON.stringify({
     version: 1,
@@ -49,7 +53,7 @@ try {
   for (const [n, plan] of [[1, "team"], [2, "free"], [3, "free"], [4, null]]) {
     const dir = path.join(temp, id(n)); await fs.mkdir(dir);
     await fs.writeFile(path.join(dir, "job-meta.json"), JSON.stringify({ version: 1, email: `history-${n}@example.test`, status: "completed", plan_type: plan,
-      workspace_plan_type: plan, remark: n === 1 ? "原备注" : "", account_cost_cny: n === 1 ? 12.34 : 0 }));
+      workspace_plan_type: plan, remark: n === 1 ? "原备注" : "", account_cost_cny: n === 1 ? 12.34 : 0, created_at: '2026-11-01T00:00:00.000Z' }));
     await fs.writeFile(path.join(dir, "sub2api-import-oauth.json"), JSON.stringify({ type: "sub2api-data", accounts: [{ credentials: {
       email: `history-${n}@example.test`, access_token: "fixture-access", refresh_token: "fixture-refresh", plan_type: plan } }] }));
     if (n === 3) {
@@ -79,6 +83,15 @@ try {
   assert.equal(freeHistory.data.quality.timeline.length, 10, "complete history must include non-subscribed accounts and exceed six rounds");
   assert.equal((await api(qualityRoute, { authenticated: false })).status, 403);
   assert.equal((await api(`${qualityRoute}?before=bad`)).status, 400);
+  const compactRoute = `/api/subscription-history/${first.data.records.find(r => r.email === 'history-3@example.test').id}/quality?view=periods`;
+  assert.equal((await api(compactRoute, { authenticated: false })).status, 403);
+  const compact = await api(compactRoute);
+  assert.equal(compact.status, 200);
+  assert.deepEqual(compact.data.periods.map(p => p.status), ['unknown', 'match', 'mismatch', 'match']);
+  assert.deepEqual(compact.data.periods.map(p => p.totalChecks), [0, 12, 6, 3]);
+  assert.deepEqual(compact.data.periods.map(p => p.records.length), [0, 4, 4, 3]);
+  assert.deepEqual(compact.data.periods.map(p => p.omittedCount), [0, 8, 2, 0]);
+  assert(!JSON.stringify(compact.data).includes('fixture-access'));
   assert.equal((await api(`/api/subscription-history/${"f".repeat(32)}/quality`)).status, 404);
   assert.deepEqual((await api(qualityRoute)).data, {
     records: [
@@ -158,10 +171,12 @@ try {
   assert.equal(account.accountBanned, false); assert.deepEqual(account.lastChange.types, ["recovered"]);
   assert.equal((await api("/api/jobs")).data.stats.historicalSubscriptionUnreadChanges, 1, "recovery must light badge");
   const ban = account.lastChange;
+  const beforeDeletePeriods = (await api(`${qualityRoute}?view=periods`)).data.periods;
   assert.equal((await api("/api/jobs/delete-batch", { body: { ids: [id(1)] } })).status, 200);
   account = (await api("/api/subscription-history")).data.records.find(r => r.id === account.id);
   assert.equal(account.present, false); assert.equal(account.remark, "最新备注");
   assert.deepEqual(account.lastChange, ban, "removing an account discarded its unread notice");
+  assert.deepEqual((await api(`${qualityRoute}?view=periods`)).data.periods, beforeDeletePeriods, 'deleting the live account changed the stored period boundaries');
   assert.equal((await api(`/api/subscription-history/${account.id}/credentials`)).data.text, `history-1@example.test----fixture-new-password----${secret}`);
   await stop(); await start();
   assert.equal((await api("/api/subscription-history")).data.total, 3);
