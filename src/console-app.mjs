@@ -607,6 +607,32 @@ export function createConsoleApp(options = {}) {
     },
   });
 
+  overloadCooldown.reduceConcurrency = reducePoolConcurrency;
+  overloadCooldown.getFingerprintStatus = email => {
+    const job = findJobByEmail(email);
+    return modelFingerprint.groupResult(email, getJobPlanType(job) || "unknown")?.status;
+  };
+
+  async function reducePoolConcurrency(email, config, id, concurrency, responsePolicy) {
+    return modelFingerprint.manualConcurrency(email, async recordEdit => {
+      const response = await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
+      const account = response?.data || response, previous = account?.concurrency;
+      if (monitorBackendIdentity(config) !== monitorBackendIdentity(sub2ApiSettingsConfig || sub2ApiMonitorConfig)) throw Error("Sub2API 后端已变化，降并发操作等待原后端");
+      if (dispatchPaused() || overloadCooldown.isBlocked(email) || overloadCooldown.isCountBlocked(email)) throw Error("账号过载处理已暂停，等待重试");
+      if (responsePolicy && JSON.stringify(overloadCooldown.responseFor(email)) !== JSON.stringify(responsePolicy)) throw Error("降智状态或过载策略已变化，等待重新判断");
+      if (sub2ApiAccountSchedulable(account) !== true || accountRateLimit(account).limited || usageRestricted(normalizeSub2ApiUsage(account))) return { skipped: true };
+      if (!Number.isInteger(previous) || previous < 0 || previous > 10000) throw Error("号池账号并发值不可用，等待重试");
+      const value = Math.min(previous, concurrency);
+      if (value !== previous) {
+        await recordEdit(id);
+        if (responsePolicy && JSON.stringify(overloadCooldown.responseFor(email)) !== JSON.stringify(responsePolicy)) throw Error("降智状态或过载策略已变化，等待重新判断");
+        await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ concurrency: value }) });
+        invalidateSub2ApiAccountStatusCache();
+      }
+      return { previous, value };
+    }, { planType: getJobPlanType(findJobByEmail(email)), backend: monitorBackendIdentity(config), value: concurrency, config });
+  }
+
   const accountSessionResets = new AccountSessionResets(path.join(OUTPUT_ROOT, "account-session-resets.json"));
   const sessionResetStarts = new Map();
 
@@ -1596,7 +1622,11 @@ export function createConsoleApp(options = {}) {
       if (body.enabled && accountAutomationBlocked(job.email)) throw httpError(409, "账号已确认永久停用，自动冷却已关闭");
       if (body.enabled && !overloadCooldown.snapshot(job.email).configured) throw httpError(409, "请先配置 Sub2API 后端地址和管理员 API Key");
       if (body.enabled) await assertCodexMonitoringAllowed(job);
-      await overloadCooldown.setEnabled(job.email, body.enabled);
+      if (body.strategyOverride != null && consoleSettings.current.overloadAutoCooldownSettings.stateConcurrencies) throw httpError(400, "请在任务设置中配置四组过载并发及启用开关");
+      if (body.strategyOverride !== undefined && body.strategyOverride !== null
+        && (typeof body.strategyOverride !== "object" || Array.isArray(body.strategyOverride))) throw httpError(400, "过载处理策略格式无效");
+      try { await overloadCooldown.setEnabled(job.email, body.enabled, body.strategyOverride); }
+      catch (error) { if (/过载.*(策略|并发)/.test(error.message)) throw httpError(400, error.message); throw error; }
       sendJson(res, 200, { job: publicJob(job) });
       return;
     }
@@ -1761,9 +1791,11 @@ export function createConsoleApp(options = {}) {
           const failed = results.find(result => result.status === "rejected");
           if (failed) throw failed.reason;
         };
-        await modelFingerprint.manualPoolNumber(job.email, field, write, {
+        const edit = () => modelFingerprint.manualPoolNumber(job.email, field, write, {
           planType: getJobPlanType(job), backend: monitorBackendIdentity(config), value, config,
         });
+        if (field === "concurrency") await overloadCooldown.manualConcurrencyOverride(job.email, accountIds, edit);
+        else await edit();
       } finally {
         invalidateSub2ApiAccountStatusCache();
       }

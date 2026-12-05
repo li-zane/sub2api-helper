@@ -68,6 +68,18 @@ function recentCooldownOperation(job) {
 }
 
 export function recentOperation(job, statusLabels = {}) {
+  const adjustment = job.overloadAutoCooldown?.concurrencyAdjustment;
+  if (adjustment && Date.parse(adjustment.startedAt) >= Date.parse(job.lastOperationAt || job.createdAt || 0)
+    && Date.parse(adjustment.startedAt) >= Date.parse(job.overloadAutoCooldown?.operation?.startedAt || 0)) {
+    const error = job.overloadAutoCooldown.lastError;
+    const result = adjustment.status === "completed" ? "已完成" : adjustment.status === "canceled" ? "已取消" : error ? "等待重试" : "处理中";
+    return { type: "overload_concurrency", label: "过载降并发", result, tone: error ? "error" : adjustment.status === "completed" ? "success" : "pending", at: adjustment.startedAt,
+      text: [`操作类型\noverload_concurrency`, `结果\n${result}`, `目标并发\n${adjustment.concurrency}`,
+        ...(adjustment.fingerprintStatus ? [`触发时降智状态\n${{ match: "未降智", mismatch: "已降智", unknown: "无有效检测结论" }[adjustment.fingerprintStatus] || adjustment.fingerprintStatus}`] : []),
+        ...(adjustment.validity ? [`触发时账号时效\n${adjustment.validity}`] : []),
+        ...Object.entries(adjustment.results || {}).map(([id, r]) => `号池账号 ${id}\n${r.manual ? "手动修改优先" : r.skipped ? "已跳过" : `${r.previous} → ${r.value}`}`),
+        ...(error ? [`错误详情\n${error}`] : [])].join("\n\n") };
+  }
   const cooldown = recentCooldownOperation(job);
   if (cooldown) return cooldown;
   const type = job.lastOperationType || "initial_authorization";

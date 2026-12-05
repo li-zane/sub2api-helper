@@ -20,7 +20,7 @@ export const TASK_AUTO_ACTION_LABELS = Object.freeze({
   upload: "上传到 Sub2API",
   "rotate-logout-reauthorize-upload": "一键轮换并上传",
   "enable-overload-detection": "自动开启过载检测",
-  "enable-overload-cooldown": "自动开启过载冷却",
+  "enable-overload-cooldown": "自动开启过载并发调整",
   [IMPORT_FINGERPRINT_ACTION]: "导入后检测一次降智",
 });
 const LATE_TASK_AUTO_ACTIONS = ["enable-overload-detection", "enable-overload-cooldown", IMPORT_FINGERPRINT_ACTION];
@@ -202,7 +202,13 @@ export function createConsoleSettings({
       };
       const merge = (key, target, fn, message) => normalize(key, value => {
         if (!object(value)) throw new Error(message);
-        return fn({ ...previous[target], ...value });
+        const merged = { ...previous[target], ...value };
+        if (key === "overloadAutoCooldown") {
+          for (const field of ["stateConcurrencies", "stateEnabled"]) {
+            if (Object.hasOwn(value, field) && object(value[field])) merged[field] = { ...previous[target]?.[field], ...value[field] };
+          }
+        }
+        return fn(merged);
       }, target);
       if (has("accountProxyMode") && !PROXY_MODES.includes(patch.accountProxyMode)) {
         throw errorWithStatus(400, "代理分配模式无效");

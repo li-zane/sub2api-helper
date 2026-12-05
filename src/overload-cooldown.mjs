@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { DEFAULT_POOL_SYNC_CONCURRENCY, limitPoolRequests } from "./pool-network.mjs";
 import { overloadGrid } from "../web/src/overload-grid.mjs";
+import { normalizeOverloadStrategy, resolveOverloadStrategy } from "../shared/overload-strategy.mjs";
 
 export const DEFAULT_OVERLOAD_COOLDOWN = Object.freeze({ windowMinutes: 15, threshold: 10, cooldownMinutes: 60 });
 
@@ -23,6 +24,8 @@ export function normalizeOverloadCooldown(value = DEFAULT_OVERLOAD_COOLDOWN) {
     if (typeof value[key] !== "boolean") throw new Error("账号类型冷却开关必须为布尔值");
     settings[key] = value[key];
   }
+  const strategy = normalizeOverloadStrategy(value);
+  for (const key of ["strategy", "concurrency", "fingerprintStrategies", "stateConcurrencies", "stateEnabled"]) if (Object.hasOwn(value, key) || key === "fingerprintStrategies" && value.strategy === "by-fingerprint") settings[key] = strategy[key];
   return settings;
 }
 
@@ -74,7 +77,7 @@ export class OverloadCooldown {
   snapshot(email) {
     const entry = this.accounts.get(email.toLowerCase());
     const config = this.getConfig();
-    const settings = this.getSettings(email);
+    const settings = this.settingsFor(email);
     return {
       configured: Boolean(config?.baseUrl && config?.adminApiKey), enabled: entry?.enabled === true, revision: entry?.revision || 0,
       phase: entry?.phase || "idle", coolingUntil: entry?.coolingUntil || null,
@@ -86,11 +89,23 @@ export class OverloadCooldown {
       windowCountMinutes: entry?.windowCountMinutes ?? null, lastCheckedAt: entry?.lastCheckedAt || null, lastError: entry?.lastError || null,
       windowStart: entry?.windowStart || null, windowEnd: entry?.windowEnd || null,
       settings: { ...settings },
+      effectiveStrategy: this.responseFor(email),
+      strategyOverride: settings.stateConcurrencies ? null : entry?.strategyOverride || null,
+      concurrencyAdjustment: entry?.concurrencyAdjustment ? structuredClone(entry.concurrencyAdjustment) : null,
       operation: entry?.operation ? { ...entry.operation,
         status: entry.operation.finishedAt ? entry.operation.status : entry.phase,
         error: entry.operation.finishedAt ? entry.operation.error || null : entry.lastError || null,
         resetRequestId: entry.resetRequestId || null } : null,
     };
+  }
+
+  settingsFor(email) {
+    const base = this.getSettings(email), override = this.accounts.get(email.toLowerCase())?.strategyOverride;
+    return base.stateConcurrencies ? { ...base } : { ...base, ...override };
+  }
+
+  responseFor(email) {
+    return resolveOverloadStrategy(this.settingsFor(email), this.getFingerprintStatus?.(email), this.getValidity(email));
   }
 
   isPaused(email) {
@@ -141,13 +156,14 @@ export class OverloadCooldown {
     return operation.finally(() => { if (this.locks.get(email) === operation) this.locks.delete(email); });
   }
 
-  async setEnabled(email, enabled) {
+  async setEnabled(email, enabled, strategyOverride = undefined) {
     email = email.toLowerCase();
+    const override = strategyOverride === undefined ? undefined : strategyOverride === null ? null : normalizeOverloadStrategy(strategyOverride);
     await this.lock(email, async () => {
       const config = this.getConfig();
       if (enabled && (!config?.baseUrl || !config?.adminApiKey)) throw new Error("请先配置 Sub2API 后端地址和管理员 API Key");
       const entry = this.accounts.get(email);
-      await this.update(email, { enabled, restrictionPaused: false, ...(!enabled && entry?.resumeAccountIds?.length ? { phase: "resuming" } : {}), lastError: null });
+      await this.update(email, { enabled, ...(override !== undefined ? { strategyOverride: override } : {}), restrictionPaused: false, ...(!enabled && entry?.resumeAccountIds?.length ? { phase: "resuming" } : {}), lastError: null });
     });
     this.trigger();
     if (enabled) this.onNeedCounts();
@@ -223,7 +239,7 @@ export class OverloadCooldown {
       this.running = null;
       if (this.stopped) return;
       if (this.rerun) { this.trigger(); return; }
-      const pending = [...this.accounts].filter(([email, entry]) => (this.retryBlocked || !this.isBlocked(email)) && entry.resumeAccountIds?.length);
+      const pending = [...this.accounts].filter(([email, entry]) => (this.retryBlocked || !this.isBlocked(email)) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry)));
       if (!pending.length) return;
       // Each account has a durable deadline; one timer wakes the nearest one.
       // Only unfinished/failed mutations retry at the shared statistics cadence.
@@ -241,7 +257,7 @@ export class OverloadCooldown {
     if (this.dispatchPaused()) return;
     const config = this.getConfig();
     if (this.stopped || !config?.baseUrl || !config?.adminApiKey) return;
-    const active = [...this.accounts].filter(([email, entry]) => !this.isBlocked(email) && entry.resumeAccountIds?.length);
+    const active = [...this.accounts].filter(([email, entry]) => !this.isBlocked(email) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry)));
     if (!active.length) return;
     let mapping;
     try { mapping = await this.listAccounts(config); }
@@ -267,6 +283,10 @@ export class OverloadCooldown {
     if (!entry || this.stopped || this.isBlocked(email)) return;
     const backend = this.backendIdentity(config);
     if (this.backendIdentity(this.getConfig()) !== backend) return;
+    if (this.adjustmentPending(entry)) {
+      await this.applyConcurrencyAdjustment(email, config, records);
+      entry = this.accounts.get(email);
+    }
     if (entry.resumeAccountIds?.length) {
       if (entry.backend !== backend) throw new Error("Sub2API 后端已变化，原冷却记录待恢复原后端后处理");
       if (entry.logoutBeforeCooldown && !entry.coolingUntil && entry.enabled && !entry.restrictionPaused) {
@@ -283,11 +303,12 @@ export class OverloadCooldown {
 
   countTargets() {
     return [...this.accounts].filter(([email, entry]) => entry.enabled && !entry.resumeAccountIds?.length
-      && this.typeAllowed(email) && !this.isBlocked(email) && !this.isCountBlocked(email)).map(([email]) => email);
+      && !this.adjustmentPending(entry) && this.typeAllowed(email) && !this.isBlocked(email) && !this.isCountBlocked(email)).map(([email]) => email);
   }
 
   typeAllowed(email) {
-    const type = this.getValidity(email), rule = this.getSettings(email);
+    const type = this.getValidity(email), rule = this.settingsFor(email);
+    if (rule.stateConcurrencies) return true;
     return type === "长效" ? rule.longTerm !== false : type === "轮转" ? rule.rotating !== false : true;
   }
 
@@ -295,9 +316,9 @@ export class OverloadCooldown {
     email = email.toLowerCase();
     try {
       await this.lock(email, async () => {
-        const entry = this.accounts.get(email), settings = this.getSettings(email), backend = this.backendIdentity(config);
+        const entry = this.accounts.get(email), settings = this.settingsFor(email), backend = this.backendIdentity(config);
         const { bucketMs } = overloadGrid(settings.windowMinutes), start = Date.parse(point?.start), end = Date.parse(point?.end);
-        if (this.stopped || this.dispatchPaused() || !entry?.enabled || !this.typeAllowed(email) || entry.resumeAccountIds?.length || this.isBlocked(email) || this.isCountBlocked(email)
+        if (this.stopped || this.dispatchPaused() || !entry?.enabled || !this.typeAllowed(email) || entry.resumeAccountIds?.length || this.adjustmentPending(entry) || this.isBlocked(email) || this.isCountBlocked(email)
           || backend !== this.backendIdentity(this.getConfig()) || settings.windowMinutes !== windowMinutes
           || !Number.isFinite(sampledAt) || sampledAt > this.now() || start !== Math.floor(this.now() / bucketMs) * bucketMs
           || end - start !== bucketMs || sampledAt < start || sampledAt >= end
@@ -331,6 +352,23 @@ export class OverloadCooldown {
         if (!triggerReason) return;
         const targets = [...new Set(accountIds.map(String))].filter(id => /^\d+$/.test(id) && !this.isManuallyDisabled(email, id, config));
         if (!targets.length) return;
+        const response = this.responseFor(email);
+        if (response.strategy === "skip") return;
+        if (response.strategy === "reduce-concurrency") {
+          // A fixed bucket may be polled repeatedly; commit one action per bucket.
+          const adjustment = entry.concurrencyAdjustment;
+          if (adjustment?.status === "completed" && adjustment.backend === backend && adjustment.windowStart === point.start
+            && (adjustment.fingerprintStatus ?? null) === response.fingerprintStatus && (adjustment.stateKey ?? null) === (response.stateKey ?? null)
+            && adjustment.concurrency === response.concurrency) return;
+          const mapping = await this.listAccounts(config);
+          if (this.stopped || this.dispatchPaused() || !this.accounts.get(email)?.enabled || this.isBlocked(email) || this.isCountBlocked(email)
+            || backend !== this.backendIdentity(this.getConfig()) || JSON.stringify(this.responseFor(email)) !== JSON.stringify(response)) return;
+          await this.update(email, { concurrencyAdjustment: { id: crypto.randomUUID(), backend, windowStart: point.start,
+            ...response, startedAt: new Date(this.now()).toISOString(),
+            finishedAt: null, status: "pending", accountIds: targets, results: {}, triggerReason } });
+          await this.applyConcurrencyAdjustment(email, config, mapping.get(email) || []);
+          return;
+        }
         // Commit ownership before changing remote scheduling, as in restart recovery.
         const startedAt = new Date(this.now()).toISOString();
         const logoutBeforeCooldown = settings.reauthorizeAfterCooldown === true && typeof this.afterPause === "function";
@@ -342,12 +380,71 @@ export class OverloadCooldown {
             until: coolingUntil, cooldownMinutes: settings.cooldownMinutes,
             windowMinutes, windowCount: point.count, threshold: settings.threshold,
             historyCount: history, historyMinutes: grid.historyMinutes, historyThreshold: settings.threshold * 3,
-            windowStart: point.start, windowEnd: point.end, triggerReason, finishedAt: null } });
+            windowStart: point.start, windowEnd: point.end, triggerReason, fingerprintStatus: response.fingerprintStatus, finishedAt: null } });
         await this.pause(email, config, targets.map(id => ({ id, enabled: true })));
       });
     } catch (error) {
       await this.lock(email, () => this.update(email, { lastError: String(error.message).slice(0, 300) }));
     } finally { this.trigger(); }
+  }
+
+  adjustmentPending(entry) { return entry?.concurrencyAdjustment?.status === "pending"; }
+
+  manualConcurrencyOverride(email, ids, action) {
+    email = email.toLowerCase();
+    return this.lock(email, async () => {
+      const adjustment = this.accounts.get(email)?.concurrencyAdjustment;
+      if (adjustment?.status === "pending" && adjustment.backend === this.backendIdentity(this.getConfig())) {
+        await this.update(email, { concurrencyAdjustment: { ...adjustment,
+          results: { ...adjustment.results, ...Object.fromEntries(ids.map(id => [String(id), { manual: true }])) } } });
+      }
+      return action();
+    });
+  }
+
+  async applyConcurrencyAdjustment(email, config, records) {
+    let entry = this.accounts.get(email), adjustment = entry?.concurrencyAdjustment;
+    if (!this.adjustmentPending(entry)) return;
+    if (adjustment.backend !== this.backendIdentity(config)) throw new Error("Sub2API 后端已变化，降并发操作等待原后端");
+    const response = this.responseFor(email);
+    if (!entry.enabled || response.strategy !== "reduce-concurrency" || (adjustment.fingerprintStatus ?? null) !== response.fingerprintStatus
+      || (adjustment.stateKey ?? null) !== (response.stateKey ?? null)
+      || adjustment.concurrency !== response.concurrency) {
+      await this.update(email, { concurrencyAdjustment: { ...adjustment, status: "canceled", finishedAt: new Date(this.now()).toISOString() }, lastError: null });
+      if (entry.enabled) this.onNeedCounts();
+      return;
+    }
+    if (this.isCountBlocked(email)) return;
+    for (const id of adjustment.accountIds) {
+      if (this.stopped || this.dispatchPaused() || this.isBlocked(email) || this.isCountBlocked(email)
+        || this.backendIdentity(this.getConfig()) !== adjustment.backend) return;
+      if (Object.hasOwn(adjustment.results, id)) continue;
+      const record = records.find(record => String(record.id) === id);
+      let result = { skipped: true };
+      if (record?.enabled === true && record.canCount !== false && !this.isManuallyDisabled(email, id, config)) {
+        // The integration serializes with manual edits and fingerprint policies.
+        if (JSON.stringify(this.responseFor(email)) !== JSON.stringify(response)) return;
+        result = await this.reduceConcurrency(email, config, id, adjustment.concurrency, response);
+      }
+      adjustment = { ...adjustment, results: { ...adjustment.results, [id]: result } };
+      await this.update(email, { concurrencyAdjustment: adjustment });
+    }
+    await this.update(email, { concurrencyAdjustment: { ...adjustment, status: "completed", finishedAt: new Date(this.now()).toISOString() }, lastError: null });
+    this.onChange();
+    this.onNeedCounts();
+  }
+
+  async reduceConcurrency(email, config, id, concurrency, expectedResponse) {
+    const response = await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
+    if (this.stopped || this.dispatchPaused() || this.isBlocked(email) || this.isCountBlocked(email)
+      || this.backendIdentity(config) !== this.backendIdentity(this.getConfig())
+      || expectedResponse && JSON.stringify(this.responseFor(email)) !== JSON.stringify(expectedResponse)) throw new Error("账号过载处理状态已变化，等待重试");
+    const account = response?.data || response;
+    const previous = account?.concurrency;
+    if (!Number.isInteger(previous) || previous < 0 || previous > 10000) throw new Error("号池账号并发值不可用，等待重试");
+    const value = Math.min(previous, concurrency);
+    if (value !== previous) await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ concurrency: value }) });
+    return { previous, value };
   }
 
   async pause(email, config, records) {

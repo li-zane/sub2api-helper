@@ -13,13 +13,15 @@ import { CustomSelect } from "./custom-select.jsx";
 import { CodexCliUaSettings } from "./codex-cli-ua-settings.jsx";
 import { DEFAULT_PROXY_ROTATION, normalizeProxyRotation } from "../../shared/proxy-rotation-settings.mjs";
 import { DEFAULT_PROXY_REUSE_COOLDOWN, normalizeProxyReuseCooldown } from '../../shared/proxy-reuse-settings.mjs';
+import { normalizeStateConcurrencies, normalizeStateEnabled, stateConcurrenciesFor } from '../../shared/overload-strategy.mjs';
+import { FingerprintOverloadFields } from './fingerprint-overload-fields.jsx';
 
 const DEFAULT_TASK_AUTO_ACTION_OPTIONS = [
   { value: "authorize-codex", label: "Codex 授权" },
   { value: "upload", label: "上传到 Sub2API" },
   { value: "rotate-logout-reauthorize-upload", label: "一键轮换并上传" },
   { value: "enable-overload-detection", label: "自动开启过载检测" },
-  { value: "enable-overload-cooldown", label: "自动开启过载冷却" },
+  { value: "enable-overload-cooldown", label: "自动开启过载并发调整" },
   { value: IMPORT_FINGERPRINT_ACTION, label: "导入后检测一次降智" },
 ];
 const TASK_SETTINGS_MONITOR_FIELDS = Object.freeze(
@@ -39,8 +41,8 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
   const [priceMultiplier, setPriceMultiplier] = useState(String(settings.poolPriceMultiplier ?? DEFAULT_POOL_PRICE_MULTIPLIER));
   const [monitoring, setMonitoring] = useState(() => Object.fromEntries(TASK_SETTINGS_MONITOR_FIELDS.map(field => [field.key, String(settings.monitoring?.[field.key] ?? DEFAULT_MONITORING[field.key])])));
   const [overloadRule, setOverloadRule] = useState(() => ({ windowMinutes: String(settings.overloadAutoCooldown?.windowMinutes || 15), threshold: String(settings.overloadAutoCooldown?.threshold || 10), cooldownMinutes: String(settings.overloadAutoCooldown?.cooldownMinutes || 60) }));
-  const [resetAfterCooldown, setResetAfterCooldown] = useState(settings.overloadAutoCooldown?.reauthorizeAfterCooldown === true);
-  const [cooldownTypes, setCooldownTypes] = useState(() => ({ longTerm: settings.overloadAutoCooldown?.longTerm !== false, rotating: settings.overloadAutoCooldown?.rotating !== false }));
+  const [stateConcurrencies, setStateConcurrencies] = useState(() => stateConcurrenciesFor(settings.overloadAutoCooldown));
+  const [stateEnabled, setStateEnabled] = useState(() => normalizeStateEnabled(settings.overloadAutoCooldown?.stateEnabled));
   const [webMonitor, setWebMonitor] = useState(() => ({ enabled: settings.webSessionMonitor?.enabled === true, autoRelogin: settings.webSessionMonitor?.autoRelogin !== false, intervalMinutes: String(settings.webSessionMonitor?.intervalMinutes || 15), retryMinutes: String(settings.webSessionMonitor?.retryMinutes || 60) }));
   const [accountProxyMode, setAccountProxyMode] = useState(() => ["sub2api", "plan"].includes(settings.accountProxyMode) ? settings.accountProxyMode : "global");
   const [rotation, setRotation] = useState(() => ({ ...DEFAULT_PROXY_ROTATION, ...settings.proxyRotation }));
@@ -77,8 +79,8 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     setTimeZone(DEFAULT_DISPLAY_TIME_ZONE);
     setPriceMultiplier(String(DEFAULT_POOL_PRICE_MULTIPLIER));
     setOverloadRule({ windowMinutes: "15", threshold: "10", cooldownMinutes: "60" });
-    setResetAfterCooldown(false);
-    setCooldownTypes({ longTerm: true, rotating: true });
+    setStateConcurrencies(stateConcurrenciesFor());
+    setStateEnabled(normalizeStateEnabled());
     setWebMonitor({ enabled: false, autoRelogin: true, intervalMinutes: "15", retryMinutes: "60" });
     setMonitoring(Object.fromEntries(TASK_SETTINGS_MONITOR_FIELDS.map(field => [field.key, String(field.default)])));
     setAccountProxyMode("global");
@@ -111,15 +113,15 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     try { loginTimeoutMinutes = normalizeLoginTimeoutMinutes(Number(loginTimeout)); smsTimeoutMinutes = normalizeSmsTimeoutMinutes(Number(smsTimeout)); }
     catch (error) { setError(error.message); return; }
     const overloadAutoCooldown = Object.fromEntries(Object.entries(overloadRule).map(([key, value]) => [key, Number(value)]));
-    if (resetAfterCooldown || Object.hasOwn(settings.overloadAutoCooldown || {}, "reauthorizeAfterCooldown"))
-      overloadAutoCooldown.reauthorizeAfterCooldown = resetAfterCooldown;
-    for (const key of ["longTerm", "rotating"]) {
-      if (!cooldownTypes[key] || Object.hasOwn(settings.overloadAutoCooldown || {}, key)) overloadAutoCooldown[key] = cooldownTypes[key];
+    try {
+      overloadAutoCooldown.stateConcurrencies = normalizeStateConcurrencies(stateConcurrencies);
+      overloadAutoCooldown.stateEnabled = normalizeStateEnabled(stateEnabled);
     }
+    catch (error) { setError(error.message); return; }
     if (!Number.isInteger(overloadAutoCooldown.windowMinutes) || overloadAutoCooldown.windowMinutes < 1 || overloadAutoCooldown.windowMinutes > 1440
       || !Number.isInteger(overloadAutoCooldown.threshold) || overloadAutoCooldown.threshold < 1 || overloadAutoCooldown.threshold > 100000
       || !Number.isInteger(overloadAutoCooldown.cooldownMinutes) || overloadAutoCooldown.cooldownMinutes < 1 || overloadAutoCooldown.cooldownMinutes > 43200) {
-      setError("自动冷却规则需填写有效整数：窗口 1–1440 分钟、阈值 1–100000 次、冷却 1–43200 分钟");
+      setError("过载规则需填写有效整数：窗口 1–1440 分钟、阈值 1–100000 次");
       return;
     }
     const configuredRows = autoRows
@@ -354,42 +356,29 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
               {TASK_SETTINGS_MONITOR_FIELDS.filter(field => field.group === group).map(monitoringField)}
             </div>
             <div className="task-auto-empty">{group === "号池异常恢复" ? "跟随号池状态刷新，发现可恢复错误立即加入共享授权队列，不另设巡检；重试间隔仅用于失败后的再次尝试，设为 0 时不设失败冷却。"
-              : "仅请求号池，默认网络并发 100。调用与过载默认每 60 秒统一统计；曲线每格跟随下方的过载统计窗口，默认 15 分钟一格，展示 6 格。当前格和图表累计共用采集，任一达到各自阈值就冷却；历史格缓存复用，冷却到期独立恢复。关闭页面后继续同步。"}</div>
+              : "仅请求号池，默认网络并发 100。调用与过载默认每 60 秒统一统计；曲线每格跟随过载统计窗口，默认 15 分钟一格，展示 6 格。当前格和累计共用采集，任一达到阈值后应用对应分类的并发上限。关闭页面后继续同步。"}</div>
           </section>
         ))}
         <section className="task-auto-settings task-overload-settings" aria-labelledby="task-overload-title">
           <div className="section-title-row">
             <Activity size={15} className="task-section-icon" aria-hidden="true" />
             <h3 id="task-overload-title">过载</h3>
-            <HelpTip label="过载设置说明">冷却读取号池已有请求日志，不主动发起模型测试。统计频率在“号池与用量同步”中统一设置，每次统计后判断当前固定格或图表累计是否达到各自阈值，任一达到就冷却。账号的“过载”和“冷却”开关分别开启。</HelpTip>
+            <HelpTip label="过载设置说明">读取号池已有请求日志。统计频率在“号池与用量同步”中统一设置，当前固定格或累计任一达到阈值后，按降智状态与长效／轮转类型调整并发。账号的统计和自动调整开关分别开启。</HelpTip>
           </div>
           <div className="task-overload-cooldown">
-          <div className="section-title-row">
-            <h4 id="overload-auto-cooldown-title">自动冷却</h4>
-            <HelpTip label="过载自动冷却说明">
-              当前固定格达到阈值，或图表累计（默认 90 分钟）达到阈值的 3 倍，任一满足就暂停号池分配，与两侧能量条一致。复用同一次采集；累计数据不完整时只判断当前格。每个账号独立保存冷却截止时间，到期自动恢复，重启后继续计时。“冷却”可单独开启；恢复当格跳过旧次数，下一固定格重新判断两项阈值，累计仍超限时会再次冷却。
-            </HelpTip>
-          </div>
-          <div className="overload-rule-fields">
-            {[{ key: "windowMinutes", label: "过载统计窗口", unit: "分钟", max: 1440 }, { key: "threshold", label: "过载触发阈值", unit: "次", max: 100000 }, { key: "cooldownMinutes", label: "自动冷却时长", unit: "分钟", max: 43200 }].map(field => <label key={field.key} className="settings-field" htmlFor={`overload-rule-${field.key}`}>
-              <span>{field.label}</span><div><input id={`overload-rule-${field.key}`} type="number" min={1} max={field.max} step="1" value={overloadRule[field.key]} disabled={saving} onChange={event => setOverloadRule(current => ({ ...current, [field.key]: event.target.value }))} /><span>{field.unit}</span></div>
-            </label>)}
-          </div>
-          <div className="task-auto-action-options">
-            <label className="task-auto-action-option"><input type="checkbox" checked={cooldownTypes.longTerm} disabled={saving} onChange={e => setCooldownTypes(current => ({ ...current, longTerm: e.target.checked }))} /><span>长效账号过载后冷却</span></label>
-            <label className="task-auto-action-option"><input type="checkbox" checked={cooldownTypes.rotating} disabled={saving} onChange={e => setCooldownTypes(current => ({ ...current, rotating: e.target.checked }))} /><span>轮转账号过载后冷却</span></label>
-          </div>
-          <div className="task-auto-empty">类型按账号“时效”标签识别，两个开关默认开启；未设置类型沿用账号自己的冷却开关。关闭类型开关只停止新增冷却，已开始的冷却继续到期。</div>
-          <div className="task-auto-empty">当前 {overloadRule.windowMinutes || "—"} 分钟固定格达到 {overloadRule.threshold || "—"} 次，或图表累计达到 {overloadRule.threshold ? Number(overloadRule.threshold) * 3 : "—"} 次，冷却 {overloadRule.cooldownMinutes || "—"} 分钟；到期及时恢复。</div>
-          <div className="task-auto-empty">过载冷却账号手动启用后清除旧冷却记录，并重新检测一次降智。手动启用或冷却到期恢复后，先按降智处理，直到新的有效检测结果更新；检测失败继续保留该状态。</div>
-          <label className="task-auto-action-option"><input type="checkbox" checked={resetAfterCooldown} disabled={saving}
-            onChange={event => setResetAfterCooldown(event.target.checked)} /><span>冷却前登出所有设备，结束后重登授权</span></label>
-          <div className="task-auto-empty">默认关闭。开启后，触发冷却时先暂停调度并登出所有设备，确认登出后开始冷却；到期重新登录 Web、完成 Codex 授权并更新原号池凭据，成功后恢复调度，失败保持暂停。整个流程沿用原绑定 IP，不轮换密码或 2FA。</div>
+            <h4 id="overload-auto-cooldown-title">四组过载并发策略</h4>
+            <FingerprintOverloadFields value={stateConcurrencies} enabled={stateEnabled} onChange={setStateConcurrencies} onEnabledChange={setStateEnabled} disabled={saving} />
+            <div className="overload-rule-fields">
+              {[{ key: "windowMinutes", label: "过载统计窗口", unit: "分钟", max: 1440 }, { key: "threshold", label: "过载触发阈值", unit: "次", max: 100000 }].map(field => <label key={field.key} className="settings-field" htmlFor={`overload-rule-${field.key}`}>
+                <span>{field.label}</span><div><input id={`overload-rule-${field.key}`} type="number" min={1} max={field.max} step="1" value={overloadRule[field.key]} disabled={saving} onChange={event => setOverloadRule(current => ({ ...current, [field.key]: event.target.value }))} /><span>{field.unit}</span></div>
+              </label>)}
+            </div>
+            <p className="task-auto-empty">当前固定格达到 {overloadRule.threshold || "—"} 次，或图表累计达到 {overloadRule.threshold ? Number(overloadRule.threshold) * 3 : "—"} 次，按对应分类的开关和并发上限执行。</p>
           </div>
           <details className="task-overload-advanced">
-            <summary>冷却操作并发</summary>
+            <summary>过载操作并发</summary>
             <div className="task-two-fields">{OVERLOAD_SETTINGS_FIELDS.filter(field => field.key.endsWith("Concurrency")).map(monitoringField)}</div>
-            <div className="task-auto-empty">仅控制暂停、到期恢复及失败重试的网络并发，默认 100；不再单独查询过载日志。</div>
+            <div className="task-auto-empty">控制修改号池并发及失败重试的网络并发，默认 100；复用已有过载日志采集。</div>
           </details>
         </section>
         <section className="task-auto-settings" aria-labelledby="task-auto-settings-title">

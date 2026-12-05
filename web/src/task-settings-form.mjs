@@ -12,7 +12,13 @@ function settingsPatch(next, previous, nested) {
 }
 
 export function taskSettingsPatch(next, previous) {
-  return settingsPatch(next, previous, ["monitoring", "webSessionMonitor", "overloadAutoCooldown", "proxyRotation", "proxyReuseCooldown"]);
+  const patch = settingsPatch(next, previous, ["monitoring", "webSessionMonitor", "overloadAutoCooldown", "proxyRotation", "proxyReuseCooldown"]);
+  for (const field of ["stateConcurrencies", "stateEnabled"]) {
+    if (patch.overloadAutoCooldown?.[field] && previous.overloadAutoCooldown?.[field]) {
+      patch.overloadAutoCooldown[field] = Object.fromEntries(Object.entries(patch.overloadAutoCooldown[field]).filter(([key, value]) => value !== previous.overloadAutoCooldown[field][key]));
+    }
+  }
+  return patch;
 }
 
 export function fingerprintSettingsPatch(next, previous) {

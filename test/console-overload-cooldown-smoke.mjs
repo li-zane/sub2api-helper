@@ -15,16 +15,22 @@ const output = path.join(temp, "output");
 const statePath = path.join(output, "overload-cooldown.json");
 const email = "cooling@example.test";
 const fingerprintScenario = process.argv.includes("--fingerprint");
+const concurrencyScenario = process.argv.includes("--reduce-concurrency");
 const records = [
   { id: 7, platform: "openai", type: "oauth", name: "冷却测试账号", status: "active", schedulable: true, proxy_id: 0, credentials: { email, plan_type: "plus" } },
   { id: 8, platform: "openai", type: "oauth", name: "原本停用账号", status: "active", schedulable: false, proxy_id: 0, credentials: { email: "manual@example.test", plan_type: "free" } },
 ];
+if (concurrencyScenario) {
+  records[0].concurrency = 10; records[1].concurrency = 9;
+  records.push({ ...records[0], id: 9, concurrency: 2 });
+}
 let samples = 0, finishSample;
 const sampleReady = new Promise(resolve => { finishSample = resolve; });
 let releaseSample;
 const sampleRelease = new Promise(resolve => { releaseSample = resolve; });
 if (fingerprintScenario) records[0].credentials.access_token = "fixture-access";
 const changes = [];
+const concurrencyChanges = [];
 const remote = http.createServer(async (req, res) => {
   const chunks = []; for await (const chunk of req) chunks.push(chunk);
   const body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
@@ -38,6 +44,11 @@ const remote = http.createServer(async (req, res) => {
     return res.end('data: {"type":"response.completed","response":{"status":"completed","output":[{"content":[{"type":"output_text","text":"<final_answer>21</final_answer>"}]}],"usage":{"input_tokens":10,"output_tokens":20}}}\n\n');
   }
   if (fingerprintScenario && url.pathname === "/api/v1/admin/accounts/7") return res.end(JSON.stringify({data:records[0]}));
+  const concurrencyRecord = concurrencyScenario && records.find(record => url.pathname === `/api/v1/admin/accounts/${record.id}`);
+  if (concurrencyRecord) {
+    if (req.method === "PUT") { assert.deepEqual(Object.keys(body), ["concurrency"]); concurrencyChanges.push({ id: concurrencyRecord.id, ...body }); Object.assign(concurrencyRecord, body); }
+    return res.end(JSON.stringify({ data: concurrencyRecord }));
+  }
   if (url.pathname === "/api/v1/admin/accounts") return res.end(JSON.stringify({ data: { items: records, total: records.length, pages: 1 } }));
   if (url.pathname === "/api/v1/admin/proxies/all" || url.pathname === "/api/v1/admin/groups/all") return res.end("[]");
   if (url.pathname.includes("/ops/requests")) return res.end('{"data":{"items":[],"total":0}}');
@@ -88,6 +99,35 @@ try {
   for (const types of [{ longTerm: "false" }, { rotating: 1 }]) {
     assert.equal((await post("/api/task-settings", { overloadAutoCooldown: types })).status, 400);
   }
+  if (concurrencyScenario) {
+    const route = `/api/jobs/${jobId}/overload-auto-cooldown`;
+    for (const invalid of [{ strategy: "bad" }, { concurrency: 0 }, { concurrency: null }]) {
+      assert.equal((await post("/api/task-settings", { overloadAutoCooldown: invalid })).status, 400);
+      assert.equal((await post(route, { enabled: false, strategyOverride: invalid })).status, 400);
+    }
+    assert.equal((await fetch(base + route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true, strategyOverride: { strategy: "reduce-concurrency", concurrency: 1 } }) })).status, 403);
+    assert.equal((await post("/api/task-settings", { overloadAutoCooldown: { strategy: "reduce-concurrency", concurrency: 4 } })).status, 200);
+    const before = await job();
+    assert.equal((await post(route, { enabled: true })).status, 200);
+    await waitFor(async () => (await job()).overloadAutoCooldown.concurrencyAdjustment?.status === "completed");
+    assert.equal(records[0].concurrency, 4); assert.equal(records[2].concurrency, 2);
+    assert(records[0].schedulable && records[2].schedulable); assert.equal(records[1].schedulable, false);
+    assert.deepEqual(changes, []); assert.deepEqual(concurrencyChanges, [{ id: 7, concurrency: 4 }]);
+    const reduced = await job(); assert.equal(reduced.status, before.status); assert.equal(reduced.assignedProxyId, before.assignedProxyId);
+    assert.equal(reduced.overloadAutoCooldown.operation, null); assert.equal(recentOperation(reduced).label, "过载降并发");
+    const adjustmentId = reduced.overloadAutoCooldown.concurrencyAdjustment.id;
+    await stop(); await start();
+    assert.equal((await job()).overloadAutoCooldown.concurrencyAdjustment.id, adjustmentId);
+    await post(`/api/sub2api/accounts/${jobId}/concurrency`, { concurrency: 6 });
+    await get("/api/sub2api/account-status?refresh=1");
+    assert.equal(records[0].concurrency, 6); assert.equal(records[2].concurrency, 6);
+    assert.equal((await post(route, { enabled: true, strategyOverride: { strategy: "cooldown", concurrency: 2 } })).status, 200);
+    assert.equal((await job()).overloadAutoCooldown.settings.strategy, "cooldown");
+    await post(route, { enabled: false, strategyOverride: null });
+    assert.equal((await job()).overloadAutoCooldown.strategyOverride, null);
+    assert.equal((await job()).overloadAutoCooldown.settings.strategy, "reduce-concurrency");
+    console.log("OVERLOAD_CONCURRENCY_HTTP_PASS authenticated global/account strategy; validation; duplicate lower-only writes; no pause/login; restart; recent feedback; manual concurrency; override reset");
+  } else {
   await post("/api/task-settings", { overloadAutoCooldown: { longTerm: false, rotating: true } });
   await post(`/api/jobs/${jobId}/remark`, { remark: "[时效] 长效。" });
   assert.deepEqual((await get("/api/task-settings")).settings.overloadAutoCooldown, { ...rule, longTerm: false, rotating: true });
@@ -162,6 +202,7 @@ try {
     if (process.env.OVERLOAD_COOLDOWN_FIXTURE_FILE) await fs.writeFile(process.env.OVERLOAD_COOLDOWN_FIXTURE_FILE, JSON.stringify({ url: base, output, temp, jobId }));
     console.log(`UI_FIXTURE=${base}`);
     await new Promise(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); });
+  }
   }
 } catch (error) { error.message += `\n${logs}`; throw error; }
 finally { releaseSample(); await stop(); remote.closeAllConnections(); await new Promise(resolve => remote.close(resolve)); await fs.rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }

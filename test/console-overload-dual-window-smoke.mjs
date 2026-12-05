@@ -5,11 +5,16 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { recentIntervals, OVERLOAD_MESSAGE } from "../src/overload-monitor.mjs";
 
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-dual-threshold-http-"));
 const email = "threshold-change@example.test", id = "11111111-1111-4111-8111-111111111111";
-const now = Date.now(), grid = recentIntervals(now);
+// Keep the HTTP fixture in the middle of a bucket even when CI starts at a
+// quarter-hour boundary. The child clock still advances for fresh samples.
+const now = Math.floor(Date.now() / 900000) * 900000 + 450000, grid = recentIntervals(now);
+const clockFile = path.join(temp, "fixture-clock.mjs");
+await fs.writeFile(clockFile, `const realNow = Date.now; const started = realNow(); Date.now = () => ${now} + realNow() - started;\n`);
 const rows = grid.flatMap((p, i) => Array.from({ length: [3, 2, 2, 2, 2, 1][i] }, (_, n) => ({
   id: i * 100 + n, account_id: 7, status_code: 503, message: OVERLOAD_MESSAGE,
   created_at: new Date(Math.min(Date.parse(p.start) + 1, now - 1)).toISOString(),
@@ -52,7 +57,7 @@ const api = async (route, body) => {
 };
 const job = async () => (await api("/api/jobs")).jobs.find(j => j.id === id);
 async function start() {
-  child = spawn(process.execPath, ["src/console-server.mjs", "--host", "127.0.0.1", "--port", String(port)], {
+  child = spawn(process.execPath, ["--import", pathToFileURL(clockFile).href, "src/console-server.mjs", "--host", "127.0.0.1", "--port", String(port)], {
     windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ONBOARDING_OUTPUT_ROOT: temp,
       LOCALAPPDATA: temp, TOSUB2_CREDENTIAL_KEY: "ab".repeat(32), TOSUB2_LINUX_CREDENTIAL_ROOT: path.join(temp, "credentials"),
       TOSUB2_MAC_CREDENTIAL_ROOT: path.join(temp, "credentials"), SUB2API_MONITOR_ENABLED: "0" },

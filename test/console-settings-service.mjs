@@ -119,6 +119,18 @@ try {
   await reuseReloaded.save({ maxAccountsPerIp: 3 });
   const bindingReloaded = create(); await bindingReloaded.load();
   assert.equal(bindingReloaded.publicProxySettings().maxAccountsPerIp, 3);
+  const caps = { mismatchedLongTerm: 1, matchedLongTerm: 6, mismatchedRotation: 2, matchedRotation: 8 };
+  await bindingReloaded.save({ overloadAutoCooldown: { stateConcurrencies: caps, stateEnabled: { matchedLongTerm: false } } });
+  await Promise.all([
+    bindingReloaded.save({ overloadAutoCooldown: { stateEnabled: { mismatchedRotation: false } } }),
+    bindingReloaded.save({ overloadAutoCooldown: { stateConcurrencies: { matchedLongTerm: 5 } } }),
+  ]);
+  const switched = create(); await switched.load();
+  assert.equal(switched.publicSettings().overloadAutoCooldown.stateEnabled.matchedLongTerm, false);
+  assert.equal(switched.publicSettings().overloadAutoCooldown.stateEnabled.mismatchedRotation, false);
+  assert.equal(switched.publicSettings().overloadAutoCooldown.stateEnabled.mismatchedLongTerm, true);
+  assert.deepEqual(switched.publicSettings().overloadAutoCooldown.stateConcurrencies, { ...caps, matchedLongTerm: 5 });
+  await assert.rejects(switched.save({ overloadAutoCooldown: { stateEnabled: { matchedLongTerm: 'false' } } }), { status: 400 });
   console.log("CONSOLE_SETTINGS_SERVICE_PASS serialized patches; proxy ordering; private projection; write and linked-save rollback; retry; shutdown drain; legacy reload");
 } finally {
   await fs.rm(root, { recursive: true, force: true });

@@ -3995,6 +3995,9 @@ button.status-toggle.on .status-toggle-thumb {
 
 .codex-status .overload-toggle-control { grid-area: overload; }
 .codex-status .cooldown-toggle-control { grid-area: cooldown; }
+.fingerprint-overload-rules { display: grid; gap: 12px; min-width: 0; }
+.overload-group-rule .task-auto-action-option { margin: 0; padding: 0; }
+.overload-group-rule > label:last-child { display: grid; gap: 6px; }
 .codex-status .fingerprint-toggle-control { grid-area: fingerprint; }
 .codex-status .fingerprint-action-pair { grid-area: actions; }
 .codex-status .overload-chart-status { grid-area: dashboard; min-width: 0; }

@@ -18,7 +18,7 @@ async page => {
   const api=body=>page.evaluate(async patch=>{const b=await fetch('/api/bootstrap').then(r=>r.json());const r=await fetch('/api/task-settings',{headers:{'x-console-token':b.token,'content-type':'application/json'},...(patch?{method:'POST',body:JSON.stringify(patch)}:{})});if(!r.ok)throw Error(await r.text());return(await r.json()).settings;},body);
   const open=async()=>{await page.getByRole('button',{name:'任务设置',exact:true}).click();const d=page.getByRole('dialog',{name:'任务设置',exact:true});await d.waitFor();return d;};
   const save=async d=>{const result=page.waitForResponse(r=>r.url().endsWith('/api/task-settings')&&r.request().method()==='POST');await d.getByRole('button',{name:'保存设置',exact:true}).click();const r=await result;check(r.ok(),await r.text());await d.waitFor({state:'hidden'});return page.evaluate(()=>window.fixtureTaskSettingWrites.at(-1));};
-  await api({smsTimeoutMinutes:25,poolPriceMultiplier:7,webSessionMonitor:{enabled:false,intervalMinutes:37,retryMinutes:73,autoRelogin:false},overloadAutoCooldown:{windowMinutes:21,threshold:17,cooldownMinutes:42},autoActions:{free:['enable-overload-detection']}});
+  await api({smsTimeoutMinutes:25,poolPriceMultiplier:7,webSessionMonitor:{enabled:false,intervalMinutes:37,retryMinutes:73,autoRelogin:false},overloadAutoCooldown:{windowMinutes:21,threshold:17,cooldownMinutes:42,stateConcurrencies:{mismatchedLongTerm:1,matchedLongTerm:4,mismatchedRotation:1,matchedRotation:4},stateEnabled:{mismatchedLongTerm:true,matchedLongTerm:true,mismatchedRotation:true,matchedRotation:true}},autoActions:{free:['enable-overload-detection']}});
   await page.setViewportSize({width:1440,height:1000});let d=await open();
   await test('count-sync-under-pool-settings-and-independent-cooldown',async()=>{
     const section=d.locator('.task-overload-settings');check(await section.count()===1,'overload section duplicated');
@@ -26,8 +26,8 @@ async page => {
     const pool=d.locator('section').filter({has:page.getByRole('heading',{name:'号池与用量同步',exact:true})});
     check(await pool.locator('#monitor-overloadIntervalSeconds').inputValue()==='60','count sync default or grouping incorrect');
     check(await pool.locator('#monitor-overloadConcurrency').inputValue()==='100','count concurrency not under pool sync');
-    check(await section.getByRole('heading',{name:'自动冷却',exact:true}).count()===1,'cooldown heading missing');
-    check(await section.locator('input').count()===7,'cooldown inputs missing or count sync duplicated');
+    check(await section.getByRole('heading',{name:'四组过载并发策略',exact:true}).count()===1,'four concurrency heading missing');
+    check(await section.locator('input').count()===11,'group inputs missing or count sync duplicated');
     check(await d.getByRole('heading',{name:'过载监控',exact:true}).count()===0,'old overload section remains');
     check(await d.getByRole('checkbox',{name:'自动开启过载统计',exact:true}).isChecked(),'preset switch renamed incorrectly');
     check(!await section.locator('#monitor-overloadCooldownConcurrency').isVisible(),'advanced options not collapsed');
