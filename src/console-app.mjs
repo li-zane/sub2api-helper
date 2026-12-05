@@ -3704,8 +3704,9 @@ export function createConsoleApp(options = {}) {
         if (current() && /^SESSION_TOKEN_EXPIRED:/.test(error.message)) return recoverSessionResetWeb(job);
         throw error;
       }
-      state = await accountSessionResets.save(job.email, { logoutCompletedAt: new Date().toISOString(),
-        resumeAt: state.cooldownMinutes ? new Date(Date.now() + state.cooldownMinutes * 60_000).toISOString() : null,
+      const logoutConfirmedAt = Date.now();
+      state = await accountSessionResets.save(job.email, { logoutCompletedAt: new Date(logoutConfirmedAt).toISOString(),
+        resumeAt: state.cooldownMinutes ? new Date(logoutConfirmedAt + state.cooldownMinutes * 60_000).toISOString() : null,
         status: "authorizing" });
       await removePrivateFile(job.checkpointPath);
     } else await accountSessionResets.save(job.email, { status: "authorizing" });
