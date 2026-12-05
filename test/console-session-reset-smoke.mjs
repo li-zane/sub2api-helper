@@ -240,7 +240,14 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
         assert.equal(logouts, 1, 'confirmed logout repeated on manual retry');
         await fs.writeFile(gate, 'continue');
       }
-      await wait(async () => (await job()).sessionReset?.status === 'completed', 'degradation session reset not completed');
+      // Windows terminates the child immediately. Wait for both durable reset
+      // completion and the enclosing pool-sync metadata write before restart;
+      // the public in-memory completion can precede these filesystem writes.
+      await wait(async () => {
+        const current = await job();
+        const saved = JSON.parse(await fs.readFile(path.join(temp, 'account-session-resets.json'), 'utf8')).accounts[email];
+        return current.sessionReset?.status === 'completed' && saved?.status === 'completed' && !current.poolRefreshAction;
+      }, 'degradation session reset not durably completed');
       assert.equal(updates, 1); assert.equal(row.proxy_id, 3); assert.equal(row.credentials.access_token, 'reset-new-access');
       if (reloginAtStart) {
         assert.equal(row.schedulable, false, 'start re-login resumed before cooldown deadline');
