@@ -66,7 +66,7 @@
     "test:console-token": "node test/console-app-lifecycle.mjs && node test/console-token-recovery.mjs && node test/console-token-recovery-smoke.mjs",
     "test:proxy-edit": "node test/console-proxy-edit-smoke.mjs && node test/iproyal-patrol.mjs && node test/iproyal-controls.mjs && node test/iproyal-ip-usage.mjs && node test/iproyal-http.mjs",
     "test:ui:codex-runtime": "node test/run-ui-regressions.mjs --codex-runtime",
-    "test:codex-runtime": "node test/codex-cli-update.mjs && node test/console-codex-runtime-smoke.mjs",
+    "test:codex-runtime": "node test/codex-cli-image-config.mjs && node test/codex-cli-update.mjs && node test/console-codex-runtime-smoke.mjs",
     "codex:build": "node tools/codex-cli/build.mjs",
     "test:codex-cli": "node test/codex-cli-callback.mjs && node test/codex-cli-runtime-cleanup.mjs && node test/codex-cli-oauth.mjs",
     "codex:check": "node tools/codex-cli/check.mjs",

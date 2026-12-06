@@ -6,6 +6,7 @@ import { readCliImage, CLI_VERSION_PATTERN, CLI_IMAGE_ID_PATTERN } from "./codex
 import { probeCliUserAgent } from "./codex-cli-ua.mjs";
 import { withCliLock } from "./codex-cli-runtime.mjs";
 import { writePrivateJsonAtomic } from "./account-history.mjs";
+import { verifyCliSavedImageConfig } from "./codex-cli-image-config.mjs";
 
 const REPO = "li-zane/sub2api-helper";
 const ASSET = "codex-cli-linux-x64.tar.gz", MANIFEST = "codex-cli-runtime.json";
@@ -33,7 +34,7 @@ export function validateCliRuntimeManifest(value, version) {
   return value;
 }
 
-export function createCliRuntimeUpdates({ root, fetchImpl = fetch, runDocker = runCliDocker, probe = probeCliUserAgent, onUpdated = async () => {}, now = Date.now }) {
+export function createCliRuntimeUpdates({ root, fetchImpl = fetch, runDocker = runCliDocker, verifyImageConfig = verifyCliSavedImageConfig, probe = probeCliUserAgent, onUpdated = async () => {}, now = Date.now }) {
   let phase = "idle", lastError = null, target = null, running = null, checkedAt = null;
   const request = async url => {
     const response = await fetchImpl(url, { headers: { accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(120_000) });
@@ -101,12 +102,17 @@ export function createCliRuntimeUpdates({ root, fetchImpl = fetch, runDocker = r
         phase = 'downloading'; const archive = path.join(temporary, ASSET); await downloadArchive(candidate.archive, archive);
         phase = 'loading'; await runDocker(['load', '--input', archive], { timeout: 600_000 });
         const manifest = candidate.manifest;
-        const inspected = JSON.parse(await runDocker(['image', 'inspect', manifest.imageId]));
+        phase = 'verifying';
+        let inspection;
+        try { inspection = await runDocker(['image', 'inspect', manifest.imageId]); }
+        catch { inspection = await runDocker(['image', 'inspect', manifest.image]); }
+        const inspected = JSON.parse(inspection);
         const image = inspected?.[0];
-        if (image?.Id !== manifest.imageId || image?.Os !== 'linux' || image?.Architecture !== 'amd64') throw error("导入后的 Codex 镜像身份不一致", 502);
-        phase = 'verifying'; const userAgent = await probe({ root, image: manifest.imageId, version });
+        if (!CLI_IMAGE_ID_PATTERN.test(image?.Id || '') || image?.Os !== 'linux' || image?.Architecture !== 'amd64') throw error("导入后的 Codex 镜像身份不一致", 502);
+        if (image.Id !== manifest.imageId) await verifyImageConfig(image.Id, manifest.imageId);
+        const userAgent = await probe({ root, image: image.Id, version });
         if (!userAgent.startsWith(`codex_cli_rs/${version} `)) throw error("Codex 镜像运行版本与发布清单不一致", 502);
-        await writePrivateJsonAtomic(path.join(root, 'cli-runtime.json'), { version, image: manifest.imageId, userAgent, updatedAt: new Date(now()).toISOString(),
+        await writePrivateJsonAtomic(path.join(root, 'cli-runtime.json'), { version, image: image.Id, userAgent, updatedAt: new Date(now()).toISOString(),
           previous: { version: current.version, image: current.image } });
         await onUpdated(); phase = 'succeeded'; lastError = null;
       } finally { await fs.rm(temporary, { recursive: true, force: true }); }
