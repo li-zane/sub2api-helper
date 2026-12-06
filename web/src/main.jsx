@@ -2958,7 +2958,7 @@ function App() {
                   <div className="sub2api-binding-list">
                     {activeProfileBindings.map(([planType, profileId]) => (
                       <div className="sub2api-binding-row" key={planType}>
-                        <CustomSelect value={planType} onChange={(event) => {
+                        <CustomSelect width="100%" value={planType} onChange={(event) => {
                           const next = event.target.value;
                           removeSub2ApiPlanTypeBinding(planType);
                           if (next) updateSub2ApiPlanTypeBinding(next, profileId);
@@ -2967,7 +2967,7 @@ function App() {
                           {availablePlanTypes.filter((value) => value !== planType).map((value) => <option key={value} value={value}>{formatPlanTypeLabel(value, planTypeMapping)} ({value})</option>)}
                         </CustomSelect>
                         <span aria-hidden="true">→</span>
-                        <CustomSelect value={profileId} onChange={(event) => updateSub2ApiPlanTypeBinding(planType, event.target.value)} aria-label={`方案绑定 ${profileId}`}>
+                        <CustomSelect width="100%" value={profileId} onChange={(event) => updateSub2ApiPlanTypeBinding(planType, event.target.value)} aria-label={`方案绑定 ${profileId}`}>
                           {sub2apiSettingsDraft.profiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
                         </CustomSelect>
                         <button type="button" className="icon-button danger" onClick={() => removeSub2ApiPlanTypeBinding(planType)} title="删除绑定" aria-label="删除绑定"><Trash2 size={15} /></button>
@@ -2991,6 +2991,7 @@ function App() {
                   </div>
                 </div>
                 <FingerprintPoolPolicyPanel
+                  overloadDefaults={taskSettings?.overloadAutoCooldown}
                   activeProfile={activeSub2ApiProfile}
                   profiles={sub2apiSettingsDraft.profiles}
                   planTypeBindings={sub2apiSettingsDraft.planTypeBindings}
@@ -3007,7 +3008,7 @@ function App() {
                   disabled={sub2apiSettingsSaving}
                   headerTip={(
                     <HelpTip title="按 PlanType 指纹分池策略" label="查看按 PlanType 指纹分池策略说明">
-                      <div>为当前方案服务的可选 PlanType 分别设置指纹检测后的并发与分级优先级。</div>
+                      <div>为当前方案服务的可选 PlanType 分别设置指纹检测后的并发、分级优先级与四组过载处理策略。</div>
                       <div>按检测结果和时效标签匹配一项。命中项留空时跳过本次调整，0 为有效整数。</div>
                       {(fpSettings?.matchedConcurrency?.enabled || fpSettings?.matchedPriority?.enabled) &&
                         <div>旧规则会继续用于尚未保存独立设置的 PlanType。保存该类型的独立设置后，以本页开关为准。</div>}

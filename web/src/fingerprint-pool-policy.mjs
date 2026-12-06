@@ -1,4 +1,5 @@
 import { FINGERPRINT_POOL_FIELDS, FINGERPRINT_POOL_TIERS, fingerprintPoolTierValues } from "../../shared/fingerprint-pool-policy.mjs";
+import { normalizeStateStrategies, OVERLOAD_STATE_LABELS } from "../../shared/overload-strategy.mjs";
 
 export const POOL_STEP_FIELDS = Object.keys(FINGERPRINT_POOL_TIERS);
 const poolFields = Object.keys(FINGERPRINT_POOL_FIELDS);
@@ -36,6 +37,7 @@ export function normalizeFingerprintPoolPolicyEntry(raw) {
     const values = fingerprintPoolTierValues(section, field, raw?.rotation);
     return { enabled, ...mapPoolTiers(key => parseIntegerInRange(values[key])) };
   });
+  if (raw?.overload) sections.overload = normalizeStateStrategies(raw.overload);
   return sections;
 }
 
@@ -56,6 +58,7 @@ export function policyToDraft(policy) {
     enabled: normalized[field].enabled,
     ...mapPoolTiers(key => String(normalized[field][key] ?? "")),
   }));
+  if (normalized.overload) draft.overload = Object.fromEntries(Object.entries(normalized.overload).map(([key, rule]) => [key, { ...rule, concurrency: String(rule.concurrency), cooldownMinutes: String(rule.cooldownMinutes) }]));
   return draft;
 }
 
@@ -97,6 +100,23 @@ export function validatePolicyDraft(draft) {
       checkInput(`${field}.${key}`, draft[field][key], parseIntegerInRange, integerError);
     }
   }
+  if (draft?.overload) {
+    for (const [key, label] of Object.entries(OVERLOAD_STATE_LABELS)) {
+      const rule = draft.overload[key];
+      if (!rule || typeof rule.enabled !== 'boolean' || !['cooldown', 'reduce-concurrency'].includes(rule.strategy)) {
+        errors[`overload.${key}.strategy`] = `${label}处理方式无效`;
+        firstErrorField ??= `overload.${key}.strategy`;
+      } else if (rule.enabled) {
+        const field = rule.strategy === 'cooldown' ? 'cooldownMinutes' : 'concurrency';
+        const max = field === 'cooldownMinutes' ? 43200 : 10000;
+        const input = `overload.${key}.${field}`;
+        if (draft.__badInputs?.[input] || parseIntegerInRange(rule[field], 1, max) === null) {
+          errors[input] = `请输入 1–${max} 的整数`;
+          firstErrorField ??= input;
+        }
+      }
+    }
+  }
   return { valid: firstErrorField === null, errors, firstErrorField, firstErrorMessage: errors[firstErrorField] ?? "" };
 }
 
@@ -108,6 +128,10 @@ export function draftToPolicy(draft) {
       ...mapPoolTiers(key => draft?.__badInputs?.[`${field}.${key}`] ? null : parseIntegerInRange(draft?.[field]?.[key])),
     };
   });
+  if (draft?.overload) sections.overload = normalizeStateStrategies(Object.fromEntries(Object.entries(draft.overload).map(([key, rule]) => [key, {
+    ...rule, concurrency: parseIntegerInRange(rule.concurrency, 1) ?? 1,
+    cooldownMinutes: parseIntegerInRange(rule.cooldownMinutes, 1, 43200) ?? 60,
+  }])));
   return sections;
 }
 

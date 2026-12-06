@@ -200,6 +200,18 @@
   overflow: hidden;
 }
 
+.fpp-overload-pane { min-width: 0; }
+.fpp-overload-pane > legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+.fpp-overload-pane .overload-group-rule { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(90px, 1fr) minmax(100px, 1fr); align-items: center; gap: 12px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+.fpp-overload-pane .overload-group-rule > label { display: grid; gap: 6px; min-width: 0; }
+.fpp-overload-pane .overload-group-rule > .task-auto-action-option { display: flex; }
+.fpp-overload-pane .overload-group-rule input[type=number], .fpp-overload-pane .overload-group-rule select { width: 100%; min-width: 0; min-height: 40px; }
+.fpp-overload-pane .fpp-inline-error { grid-column: 1 / -1; }
+@media (max-width: 600px) {
+  .fpp-overload-pane .overload-group-rule { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .fpp-overload-pane .overload-group-rule > .task-auto-action-option { grid-column: 1 / -1; }
+}
+
 .fpp-residual-banner {
   display: flex;
   flex-wrap: wrap;

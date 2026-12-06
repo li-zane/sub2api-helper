@@ -1,74 +1,82 @@
 async page => {
-  const evidence = "__UI_TEST_EVIDENCE_DIR__", results = [], errors = [], writes = [];
-  const labels = ['降智长效', '不降智长效', '降智轮转', '不降智轮转'];
-  const keys = ['mismatchedLongTerm', 'matchedLongTerm', 'mismatchedRotation', 'matchedRotation'];
-  const caps = { mismatchedLongTerm: 1, matchedLongTerm: 4, mismatchedRotation: 1, matchedRotation: 4 };
-  const allOn = Object.fromEntries(keys.map(key => [key, true]));
-  let fail = false;
-  const check = (value, message) => { if (!value) throw Error(message); };
-  const test = async (name, run) => { try { await run(); results.push({ name, passed: true }); } catch (error) { results.push({ name, passed: false, error: error.message }); await page.screenshot({ path: evidence + '/failure-' + results.length + '.png' }); } };
+  const evidence = "__UI_TEST_EVIDENCE_DIR__", results = [], errors = [], saves = [];
+  const check = (ok, message) => { if (!ok) throw Error(message); };
+  const test = async (name, run) => { try { await run(); results.push({ name, passed: true }); } catch (error) { results.push({ name, passed: false, error: error.message }); await page.screenshot({ path: evidence + '/failure-' + results.length + '.png' }); await page.keyboard.press('Escape'); } };
   page.setDefaultTimeout(8000); page.on('pageerror', error => errors.push(error.message));
   const api = body => page.evaluate(async patch => {
     const b = await fetch('/api/bootstrap').then(r => r.json());
     const r = await fetch('/api/task-settings', { headers: { 'x-console-token': b.token, 'content-type': 'application/json' }, ...(patch ? { method: 'POST', body: JSON.stringify(patch) } : {}) });
     if (!r.ok) throw Error(await r.text()); return (await r.json()).settings;
   }, body);
-  await api({ overloadAutoCooldown: { stateConcurrencies: caps, stateEnabled: allOn } });
-  await page.route('**/api/task-settings', async route => {
-    if (route.request().method() === 'POST') {
-      writes.push(1);
-      if (fail) return route.fulfill({ status: 503, json: { error: 'fixture-group-save-failed' } });
+  await api({ overloadAutoCooldown: { strategy: 'cooldown', concurrency: 1, cooldownMinutes: 30 } });
+  let failSave = false;
+  let pool = { baseUrl: 'https://fixture.test', profiles: [{ id: 'default', name: '默认方案', fingerprintPoolPolicies: { free: { concurrency: { enabled: true, matchedLongTerm: 6, mismatchedLongTerm: 1, matchedRotation: 8, mismatchedRotation: 2 }, priority: { enabled: false } } } }], activeProfileId: 'default', planTypeBindings: { free: 'default', team: 'default' } };
+  for (const route of ['**/api/sub2api/settings', '**/api/sub2api/monitor']) await page.route(route, async r => {
+    if (r.request().method() === 'POST') {
+      if (failSave) return r.fulfill({ status: 503, json: { error: 'fixture-overload-save-failed' } });
+      pool = r.request().postDataJSON().config; saves.push(pool);
     }
-    await route.continue();
+    await r.fulfill({ json: { hasAdminApiKey: true, config: pool, profiles: pool.profiles, activeProfileId: pool.activeProfileId, planTypeBindings: pool.planTypeBindings } });
   });
+  await page.route('**/api/sub2api/account-status*', r => r.fulfill({ json: { configured: false, accounts: {} } }));
+  await page.route('**/api/sub2api/groups*', r => r.fulfill({ json: { groups: [] } }));
+  await page.route('**/api/sub2api/proxies*', r => r.fulfill({ json: { proxies: [] } }));
   await page.setViewportSize({ width: 1440, height: 1000 }); await page.reload();
-  const open = async () => { await page.getByRole('button', { name: '任务设置', exact: true }).click(); const d = page.getByRole('dialog', { name: '任务设置', exact: true }); await d.waitFor(); return d; };
-  const save = async dialog => {
+  const openTask = async () => { await page.getByRole('button', { name: '任务设置', exact: true }).click(); const d = page.getByRole('dialog', { name: '任务设置', exact: true }); await d.waitFor(); return d; };
+  const openPool = async () => { await page.getByRole('region', { name: 'Sub2API 配置与号池监控' }).getByRole('button', { name: '配置', exact: true }).click(); const d = page.getByRole('dialog', { name: 'Sub2API 配置', exact: true }); await d.waitFor(); return d; };
+  const selectFree = async d => { const t = d.getByRole('tab', { name: /^free|^Free/ }).first(); await t.click(); };
+  const savePool = async d => { const response = page.waitForResponse(r => r.url().endsWith('/api/sub2api/settings') && r.request().method() === 'POST'); await d.getByRole('button', { name: '保存配置', exact: true }).click(); check((await response).ok(), 'pool save failed'); await d.waitFor({ state: 'hidden' }); };
+
+  await test('task-settings-has-default-action-and-no-four-group-controls', async () => {
+    const d = await openTask(), section = d.locator('.task-overload-settings');
+    check(await section.getByRole('heading', { name: '默认过载处理', exact: true }).count() === 1, 'default heading missing');
+    check(await section.getByRole('switch').count() === 0, 'group controls still in task settings');
+    await section.getByRole('combobox', { name: '默认过载处理方式' }).selectOption('reduce-concurrency');
+    await section.getByRole('spinbutton', { name: '默认过载目标并发' }).fill('3');
+    await section.scrollIntoViewIfNeeded(); await section.screenshot({ path: evidence + '/overload-default-desktop.png' });
     const response = page.waitForResponse(r => r.url().endsWith('/api/task-settings') && r.request().method() === 'POST');
-    await dialog.getByRole('button', { name: '保存设置', exact: true }).click(); check((await response).ok(), 'settings save failed'); await dialog.waitFor({ state: 'hidden' });
-  };
-  await test('exactly-four-group-switches-no-account-inheritance-or-override', async () => {
-    check(await page.getByRole('button', { name: /过载处理策略/ }).count() === 0, 'account override popup remains');
-    const dialog = await open(), section = dialog.locator('.task-overload-settings');
-    check(await section.getByRole('switch').count() === 4, 'four independent switches missing');
-    check(await section.getByRole('combobox').count() === 0, 'handling selector remains');
-    check(await dialog.getByText(/跟随全局四组/).count() === 0, 'inheritance option remains');
-    for (const [i, value] of [1, 6, 2, 8].entries()) await section.getByRole('spinbutton', { name: `过载${labels[i]}目标并发`, exact: true }).fill(String(value));
-    await section.getByRole('switch', { name: '启用降智长效过载并发调整', exact: true }).uncheck();
-    await section.getByRole('switch', { name: '启用不降智轮转过载并发调整', exact: true }).uncheck();
-    check(await section.getByRole('spinbutton', { name: '过载降智长效目标并发', exact: true }).isDisabled(), 'disabled group cap is editable');
-    check(await section.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }).isEnabled(), 'switch affected another group');
-    await section.screenshot({ path: evidence + '/group-switches-desktop.png' }); await save(dialog);
-    const state = (await api()).overloadAutoCooldown;
-    check(keys.map(k => state.stateConcurrencies[k]).join() === '1,6,2,8', 'independent caps lost');
-    check(keys.map(k => state.stateEnabled[k]).join() === 'false,true,true,false', 'independent switch values lost');
+    await d.getByRole('button', { name: '保存设置', exact: true }).click(); check((await response).ok(), 'default save failed'); await d.waitFor({ state: 'hidden' });
+    const saved = (await api()).overloadAutoCooldown; check(saved.strategy === 'reduce-concurrency' && saved.concurrency === 3, 'default not persisted');
   });
-  await test('reopen-and-concurrent-group-edits-preserve-other-values', async () => {
-    const dialog = await open(), section = dialog.locator('.task-overload-settings');
-    check(!await section.getByRole('switch', { name: '启用降智长效过载并发调整', exact: true }).isChecked(), 'reopen lost off state');
-    await api({ overloadAutoCooldown: { stateEnabled: { mismatchedRotation: false } } });
-    await section.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }).fill('7');
-    await save(dialog); const state = (await api()).overloadAutoCooldown;
-    check(state.stateEnabled.mismatchedRotation === false && state.stateEnabled.mismatchedLongTerm === false, 'concurrent off states overwritten');
-    check(state.stateConcurrencies.matchedLongTerm === 7 && state.stateConcurrencies.matchedRotation === 8, 'other caps overwritten');
+  await test('sub2api-plan-tab-has-four-independent-actions-with-tier-settings', async () => {
+    const d = await openPool(); await selectFree(d);
+    const pane = d.locator('.fpp-overload-pane');
+    check(await d.locator('.fpp-pane-title').filter({ hasText: '分级并发' }).count() === 1, 'tier concurrency not alongside overload');
+    check(await pane.getByRole('switch').count() === 4, 'four independent switches missing');
+    await pane.getByRole('combobox', { name: '过载降智长效处理方式', exact: true }).selectOption('cooldown');
+    await pane.getByRole('spinbutton', { name: '过载降智长效冷却时长', exact: true }).fill('7');
+    await pane.getByRole('combobox', { name: '过载不降智长效处理方式', exact: true }).selectOption('reduce-concurrency');
+    await pane.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }).fill('4');
+    await pane.getByRole('switch', { name: /不降智轮转过载处理$/ }).uncheck();
+    check(!await pane.getByRole('combobox', { name: '过载不降智轮转处理方式', exact: true }).isEnabled(), 'off group controls remain enabled');
+    await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: evidence + '/overload-groups-desktop.png' });
+    await savePool(d);
+    const p = saves.at(-1).profiles[0].fingerprintPoolPolicies.free;
+    check(p.overload.mismatchedLongTerm.cooldownMinutes === 7 && p.overload.matchedLongTerm.concurrency === 4 && !p.overload.matchedRotation.enabled, 'group payload lost values');
+    check(p.concurrency.matchedLongTerm === 6, 'overload save changed regular tier cap');
   });
-  await test('failed-save-retains-switch-and-retry', async () => {
-    const dialog = await open(), section = dialog.locator('.task-overload-settings');
-    const toggle = section.getByRole('switch', { name: '启用不降智长效过载并发调整', exact: true }); await toggle.uncheck();
-    fail = true; await dialog.getByRole('button', { name: '保存设置', exact: true }).click(); await dialog.getByText('fixture-group-save-failed', { exact: true }).waitFor();
-    check(!await toggle.isChecked(), 'failed save reset switch'); fail = false; await save(dialog);
-    check((await api()).overloadAutoCooldown.stateEnabled.matchedLongTerm === false, 'retry lost off state');
+  await test('plan-tabs-preserve-drafts-and-save-failure-keeps-edits', async () => {
+    const d = await openPool(); await selectFree(d);
+    const value = d.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }); await value.fill('5');
+    await d.getByRole('tab', { name: /^team|^Team/ }).first().click(); await selectFree(d); check(await value.inputValue() === '5', 'tab switch discarded draft');
+    failSave = true; await d.getByRole('button', { name: '保存配置', exact: true }).click(); await d.getByRole('alert').filter({ hasText: 'fixture-overload-save-failed' }).waitFor();
+    check(await value.inputValue() === '5', 'failed save discarded draft'); failSave = false; await savePool(d);
+    check(saves.at(-1).profiles[0].fingerprintPoolPolicies.free.overload.matchedLongTerm.concurrency === 5, 'retry lost value');
   });
-  await test('mobile-containment-reenable-validation-and-page-health', async () => {
-    await page.setViewportSize({ width: 375, height: 812 }); const dialog = await open(), section = dialog.locator('.task-overload-settings');
-    const toggle = section.getByRole('switch', { name: '启用降智长效过载并发调整', exact: true }); await toggle.check();
-    const input = section.getByRole('spinbutton', { name: '过载降智长效目标并发', exact: true }); check(await input.isEnabled(), 'reenable did not unlock cap');
-    await section.scrollIntoViewIfNeeded(); check(await section.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth), 'mobile group controls overflow');
-    await section.screenshot({ path: evidence + '/group-switches-mobile.png' });
-    const count = writes.length; await input.fill('0'); await dialog.getByRole('button', { name: '保存设置', exact: true }).click(); check(writes.length === count, 'invalid enabled cap was submitted');
-    await input.fill('1'); await save(dialog); check((await api()).overloadAutoCooldown.stateEnabled.mismatchedLongTerm, 'reenable not saved');
-    check(new URL(page.url()).hostname === '127.0.0.1' && Boolean(await page.title()) && Boolean(await page.locator('tr.job-row').first().innerText()), 'page identity/content');
+  await test('mobile-validation-reopen-and-page-health', async () => {
+    await page.setViewportSize({ width: 375, height: 812 }); const d = await openPool(); await selectFree(d);
+    const pane = d.locator('.fpp-overload-pane'), input = pane.getByRole('spinbutton', { name: '过载降智长效冷却时长', exact: true });
+    check(await input.inputValue() === '7', 'cooldown did not persist');
+    await input.fill('0'); const before = saves.length; await d.getByRole('button', { name: '保存配置', exact: true }).click();
+    check(saves.length === before, 'invalid cooldown submitted'); check(await input.getAttribute('aria-invalid') === 'true', 'field error not attached');
+    await input.fill('7'); await pane.scrollIntoViewIfNeeded();
+    const geometry = await d.evaluate(el => ({ width: el.clientWidth, scroll: el.scrollWidth, overflow: [...el.querySelectorAll('*')].filter(e => e.getBoundingClientRect().right > el.getBoundingClientRect().right + 1).slice(0, 6).map(e => ({ tag: e.tagName, className: String(e.className), width: e.getBoundingClientRect().width, right: e.getBoundingClientRect().right })) }));
+    check(geometry.scroll <= geometry.width + 1, 'mobile dialog overflow ' + JSON.stringify(geometry));
+    check(await pane.locator('input,select').evaluateAll(nodes => nodes.every(el => el.getBoundingClientRect().right <= innerWidth + 1)), 'mobile inputs overflow');
+    await pane.screenshot({ path: evidence + '/overload-groups-mobile.png' }); await savePool(d);
+    check(Boolean(await page.title()) && Boolean(await page.locator('tr.job-row').first().innerText()), 'page identity/content missing');
     check(await page.locator('vite-error-overlay').count() === 0 && errors.length === 0, errors.join(';'));
   });
-  await page.unrouteAll({ behavior: 'wait' }); return { passed: results.filter(r => r.passed).length, total: results.length, results };
+  await page.unrouteAll({ behavior: 'wait' });
+  return { passed: results.filter(r => r.passed).length, total: results.length, results };
 }

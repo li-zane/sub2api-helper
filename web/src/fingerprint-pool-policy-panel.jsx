@@ -10,6 +10,8 @@ import {
   validatePolicyDraft,
 } from "./fingerprint-pool-policy.mjs";
 import "./fingerprint-pool-policy.css";
+import { FingerprintOverloadFields } from "./fingerprint-overload-fields.jsx";
+import { stateStrategiesFor } from "../../shared/overload-strategy.mjs";
 
 function getTabStatusSummary({ draft, residual, hasError }) {
   if (residual) return "残留策略，仅查看或移除";
@@ -17,6 +19,7 @@ function getTabStatusSummary({ draft, residual, hasError }) {
   const parts = [];
   if (draft?.concurrency?.enabled) parts.push("已启用分级并发");
   if (draft?.priority?.enabled) parts.push("已启用分级优先级");
+  if (draft?.overload && Object.values(draft.overload).some(rule => rule.enabled)) parts.push("已启用分类过载处理");
   return parts.join("、");
 }
 
@@ -105,6 +108,7 @@ export function FingerprintPoolPolicyPanel({
   onHandledFocusRequest,
   disabled = false,
   headerTip = null,
+  overloadDefaults = {},
 }) {
   const baseId = useId();
   const tabRefs = useRef(new Map());
@@ -149,7 +153,7 @@ export function FingerprintPoolPolicyPanel({
         draft,
         errors: validation.errors,
         hasError: !validation.valid,
-        isActiveDot: !tab.residual && validation.valid && (Boolean(draft.concurrency?.enabled) || Boolean(draft.priority?.enabled)),
+        isActiveDot: !tab.residual && validation.valid && (Boolean(draft.concurrency?.enabled) || Boolean(draft.priority?.enabled) || Boolean(draft.overload && Object.values(draft.overload).some(rule => rule.enabled))),
       });
     }
     return map;
@@ -388,6 +392,12 @@ export function FingerprintPoolPolicyPanel({
             onInputRef={setActiveInputRef}
           />
         ))}
+        <fieldset className="fpp-pane fpp-overload-pane">
+          <legend>过载处理策略</legend>
+          <FingerprintOverloadFields value={activeDraft.overload || stateStrategiesFor(overloadDefaults)} errors={activeErrors} planLabel={activeLabel}
+            disabled={disabled || isResidual} onInputRef={setActiveInputRef}
+            onChange={(overload, badInputs) => onChangeDraft?.(activeTab.key, { ...activeDraft, overload, __badInputs: { ...activeDraft.__badInputs, ...badInputs } })} />
+        </fieldset>
       </div>
     </section>
   );

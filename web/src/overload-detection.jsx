@@ -58,7 +58,8 @@ export function OverloadDetection({ job, token, onError }) {
   }, [cooldownSource?.revision, cooldownSource?.settings]);
   const cooldown = savedCooldown && (savedCooldown.revision ?? 0) > (cooldownSource?.revision ?? -1) ? savedCooldown : cooldownSource || savedCooldown;
   const cooldownEnabled = eligible && cooldown?.enabled === true;
-  const reducing = Boolean(cooldown?.settings?.stateConcurrencies) || (cooldown?.effectiveStrategy?.strategy || cooldown?.settings?.strategy) === "reduce-concurrency";
+  const reducing = (cooldown?.effectiveStrategy?.strategy || cooldown?.settings?.strategy) === "reduce-concurrency";
+  const skipping = cooldown?.effectiveStrategy?.strategy === "skip";
   const coolingUntil = job.sessionReset?.status === "cooling" ? job.sessionReset.resumeAt : cooldown?.coolingUntil;
   const cooling = Boolean(coolingUntil || ["pausing", "logging_out", "cooling", "refreshing", "resuming"].includes(cooldown?.phase));
   const cooldownHint = cooldown?.lastError ? `过载处理异常：${cooldown.lastError}`
@@ -118,9 +119,9 @@ export function OverloadDetection({ job, token, onError }) {
         disabled={!eligible || busy || !token || (!detection?.configured && !enabled)} onClick={toggle}
       ><span aria-hidden="true" /></button>
       </div>
-      <div className="overload-control cooldown-toggle-control"><span>并发</span><button type="button" role="switch" aria-checked={cooldownEnabled} aria-busy={cooldownBusy}
-        aria-label={`${job.email} ${reducing ? "过载自动降并发" : "自动冷却"}`} className={`overload-switch ${cooldownEnabled ? "enabled" : "disabled"}`}
-        title={!eligible ? codexStatusBlockReason(job) : cooldown?.configured ? (cooldownEnabled ? "关闭过载处理，并恢复本功能暂停的账号" : reducing ? "开启过载自动降并发" : "开启过载自动冷却") : "请先配置 Sub2API 后端"}
+      <div className="overload-control cooldown-toggle-control"><span>处理</span><button type="button" role="switch" aria-checked={cooldownEnabled} aria-busy={cooldownBusy}
+        aria-label={`${job.email} ${skipping ? "过载自动处理" : reducing ? "过载自动降并发" : "自动冷却"}`} className={`overload-switch ${cooldownEnabled ? "enabled" : "disabled"}`}
+        title={!eligible ? codexStatusBlockReason(job) : skipping ? "该分类已关闭过载处理，可在 Sub2API 设置中开启" : cooldown?.configured ? (cooldownEnabled ? "关闭过载处理，并恢复本功能暂停的账号" : reducing ? "开启过载自动降并发" : "开启过载自动冷却") : "请先配置 Sub2API 后端"}
         disabled={!eligible || cooldownBusy || !token || (!cooldown?.configured && !cooldownEnabled)} onClick={toggleCooldown}><span aria-hidden="true" /></button></div>
       </div>
       <div className="overload-chart-status">

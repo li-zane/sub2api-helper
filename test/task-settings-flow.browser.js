@@ -26,8 +26,9 @@ async page => {
     const pool=d.locator('section').filter({has:page.getByRole('heading',{name:'号池与用量同步',exact:true})});
     check(await pool.locator('#monitor-overloadIntervalSeconds').inputValue()==='60','count sync default or grouping incorrect');
     check(await pool.locator('#monitor-overloadConcurrency').inputValue()==='100','count concurrency not under pool sync');
-    check(await section.getByRole('heading',{name:'四组过载并发策略',exact:true}).count()===1,'four concurrency heading missing');
-    check(await section.locator('input').count()===11,'group inputs missing or count sync duplicated');
+    check(await section.getByRole('heading',{name:'默认过载处理',exact:true}).count()===1,'default overload heading missing');
+    check(await section.locator('input').count()===4,'default inputs missing or group controls remain');
+    check(await section.getByRole('switch').count()===0,'four group controls must be in Sub2API settings');
     check(await d.getByRole('heading',{name:'过载监控',exact:true}).count()===0,'old overload section remains');
     check(await d.getByRole('checkbox',{name:'自动开启过载统计',exact:true}).isChecked(),'preset switch renamed incorrectly');
     check(!await section.locator('#monitor-overloadCooldownConcurrency').isVisible(),'advanced options not collapsed');

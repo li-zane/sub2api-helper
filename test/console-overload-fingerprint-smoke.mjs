@@ -83,12 +83,12 @@ try {
     }
     assert.deepEqual(accounts.map(account => account.concurrency), [10, 10, 10, 10, 10, 10]);
     const caps = { mismatchedLongTerm: 1, matchedLongTerm: 6, mismatchedRotation: 2, matchedRotation: 8 };
-    await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: caps, threshold: 3, longTerm: false, rotating: false } });
+    await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: caps, strategy: "reduce-concurrency", concurrency: 3, threshold: 3, longTerm: false, rotating: false } });
     await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: { ...caps, matchedRotation: 0 } } }, 400);
     overloaded = true;
     for (const account of accounts) { const j = await job(account.name); await api(`/api/jobs/${j.id}/overload-auto-cooldown`, { enabled: true }); }
-    await waitFor(() => accounts.slice(0, 4).map(a => a.concurrency).join() === '6,1,8,2');
-    assert.deepEqual(accounts.map(account => account.concurrency), [6, 1, 8, 2, 10, 10]);
+    await waitFor(() => accounts.map(a => a.concurrency).join() === '6,1,8,2,3,3');
+    assert.deepEqual(accounts.map(account => account.concurrency), [6, 1, 8, 2, 3, 3]);
     assert(accounts.every(account => account.schedulable));
     for (const [i, stateKey] of ['matchedLongTerm', 'mismatchedLongTerm', 'matchedRotation', 'mismatchedRotation'].entries()) {
       assert.equal((await job(accounts[i].name)).overloadAutoCooldown.concurrencyAdjustment.stateKey, stateKey);

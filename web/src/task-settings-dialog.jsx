@@ -13,15 +13,14 @@ import { CustomSelect } from "./custom-select.jsx";
 import { CodexCliUaSettings } from "./codex-cli-ua-settings.jsx";
 import { DEFAULT_PROXY_ROTATION, normalizeProxyRotation } from "../../shared/proxy-rotation-settings.mjs";
 import { DEFAULT_PROXY_REUSE_COOLDOWN, normalizeProxyReuseCooldown } from '../../shared/proxy-reuse-settings.mjs';
-import { normalizeStateConcurrencies, normalizeStateEnabled, stateConcurrenciesFor } from '../../shared/overload-strategy.mjs';
-import { FingerprintOverloadFields } from './fingerprint-overload-fields.jsx';
+import { normalizeOverloadStrategy } from '../../shared/overload-strategy.mjs';
 
 const DEFAULT_TASK_AUTO_ACTION_OPTIONS = [
   { value: "authorize-codex", label: "Codex 授权" },
   { value: "upload", label: "上传到 Sub2API" },
   { value: "rotate-logout-reauthorize-upload", label: "一键轮换并上传" },
   { value: "enable-overload-detection", label: "自动开启过载检测" },
-  { value: "enable-overload-cooldown", label: "自动开启过载并发调整" },
+  { value: "enable-overload-cooldown", label: "自动开启过载处理" },
   { value: IMPORT_FINGERPRINT_ACTION, label: "导入后检测一次降智" },
 ];
 const TASK_SETTINGS_MONITOR_FIELDS = Object.freeze(
@@ -33,16 +32,15 @@ const TASK_SETTINGS_MONITOR_GROUPS = [...new Set(TASK_SETTINGS_MONITOR_FIELDS.fi
 
 export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMapping, returnFocusRef, onClose, onSave, request }) {
   const dialogRef = useRef(null);
-  const initialSettings = useRef(settings);
+  const initialSettings = useRef({ ...settings, overloadAutoCooldown: { strategy: 'cooldown', concurrency: 1, ...settings.overloadAutoCooldown } });
   const [limit, setLimit] = useState(() => String(settings.maxActiveJobs));
   const [loginTimeout, setLoginTimeout] = useState(() => String(settings.loginTimeoutMinutes ?? DEFAULT_LOGIN_TIMEOUT_MINUTES));
   const [smsTimeout, setSmsTimeout] = useState(() => String(settings.smsTimeoutMinutes ?? DEFAULT_SMS_TIMEOUT_MINUTES));
   const [displayTimeZone, setTimeZone] = useState(settings.displayTimeZone || DEFAULT_DISPLAY_TIME_ZONE);
   const [priceMultiplier, setPriceMultiplier] = useState(String(settings.poolPriceMultiplier ?? DEFAULT_POOL_PRICE_MULTIPLIER));
   const [monitoring, setMonitoring] = useState(() => Object.fromEntries(TASK_SETTINGS_MONITOR_FIELDS.map(field => [field.key, String(settings.monitoring?.[field.key] ?? DEFAULT_MONITORING[field.key])])));
-  const [overloadRule, setOverloadRule] = useState(() => ({ windowMinutes: String(settings.overloadAutoCooldown?.windowMinutes || 15), threshold: String(settings.overloadAutoCooldown?.threshold || 10), cooldownMinutes: String(settings.overloadAutoCooldown?.cooldownMinutes || 60) }));
-  const [stateConcurrencies, setStateConcurrencies] = useState(() => stateConcurrenciesFor(settings.overloadAutoCooldown));
-  const [stateEnabled, setStateEnabled] = useState(() => normalizeStateEnabled(settings.overloadAutoCooldown?.stateEnabled));
+  const [overloadRule, setOverloadRule] = useState(() => ({ windowMinutes: String(settings.overloadAutoCooldown?.windowMinutes || 15), threshold: String(settings.overloadAutoCooldown?.threshold || 10), cooldownMinutes: String(settings.overloadAutoCooldown?.cooldownMinutes || 60), concurrency: String(settings.overloadAutoCooldown?.concurrency ?? 1) }));
+  const [overloadStrategy, setOverloadStrategy] = useState(settings.overloadAutoCooldown?.strategy === 'reduce-concurrency' ? 'reduce-concurrency' : 'cooldown');
   const [webMonitor, setWebMonitor] = useState(() => ({ enabled: settings.webSessionMonitor?.enabled === true, autoRelogin: settings.webSessionMonitor?.autoRelogin !== false, intervalMinutes: String(settings.webSessionMonitor?.intervalMinutes || 15), retryMinutes: String(settings.webSessionMonitor?.retryMinutes || 60) }));
   const [accountProxyMode, setAccountProxyMode] = useState(() => ["sub2api", "plan"].includes(settings.accountProxyMode) ? settings.accountProxyMode : "global");
   const [rotation, setRotation] = useState(() => ({ ...DEFAULT_PROXY_ROTATION, ...settings.proxyRotation }));
@@ -78,9 +76,8 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     setSmsTimeout(String(DEFAULT_SMS_TIMEOUT_MINUTES));
     setTimeZone(DEFAULT_DISPLAY_TIME_ZONE);
     setPriceMultiplier(String(DEFAULT_POOL_PRICE_MULTIPLIER));
-    setOverloadRule({ windowMinutes: "15", threshold: "10", cooldownMinutes: "60" });
-    setStateConcurrencies(stateConcurrenciesFor());
-    setStateEnabled(normalizeStateEnabled());
+    setOverloadRule({ windowMinutes: "15", threshold: "10", cooldownMinutes: "60", concurrency: "1" });
+    setOverloadStrategy('cooldown');
     setWebMonitor({ enabled: false, autoRelogin: true, intervalMinutes: "15", retryMinutes: "60" });
     setMonitoring(Object.fromEntries(TASK_SETTINGS_MONITOR_FIELDS.map(field => [field.key, String(field.default)])));
     setAccountProxyMode("global");
@@ -112,16 +109,19 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
     let loginTimeoutMinutes, smsTimeoutMinutes;
     try { loginTimeoutMinutes = normalizeLoginTimeoutMinutes(Number(loginTimeout)); smsTimeoutMinutes = normalizeSmsTimeoutMinutes(Number(smsTimeout)); }
     catch (error) { setError(error.message); return; }
-    const overloadAutoCooldown = Object.fromEntries(Object.entries(overloadRule).map(([key, value]) => [key, Number(value)]));
+    const overloadAutoCooldown = { ...Object.fromEntries(Object.entries(overloadRule).map(([key, value]) => [key, Number(value)])), strategy: overloadStrategy };
+    const inactive = overloadStrategy === 'cooldown' ? 'concurrency' : 'cooldownMinutes';
+    if (!Number.isInteger(overloadAutoCooldown[inactive]) || overloadAutoCooldown[inactive] < 1 || overloadAutoCooldown[inactive] > (inactive === 'concurrency' ? 10000 : 43200)) {
+      overloadAutoCooldown[inactive] = initialSettings.current.overloadAutoCooldown[inactive] ?? (inactive === 'concurrency' ? 1 : 60);
+    }
     try {
-      overloadAutoCooldown.stateConcurrencies = normalizeStateConcurrencies(stateConcurrencies);
-      overloadAutoCooldown.stateEnabled = normalizeStateEnabled(stateEnabled);
+      normalizeOverloadStrategy(overloadAutoCooldown);
     }
     catch (error) { setError(error.message); return; }
     if (!Number.isInteger(overloadAutoCooldown.windowMinutes) || overloadAutoCooldown.windowMinutes < 1 || overloadAutoCooldown.windowMinutes > 1440
       || !Number.isInteger(overloadAutoCooldown.threshold) || overloadAutoCooldown.threshold < 1 || overloadAutoCooldown.threshold > 100000
       || !Number.isInteger(overloadAutoCooldown.cooldownMinutes) || overloadAutoCooldown.cooldownMinutes < 1 || overloadAutoCooldown.cooldownMinutes > 43200) {
-      setError("过载规则需填写有效整数：窗口 1–1440 分钟、阈值 1–100000 次");
+      setError("过载规则需填写有效整数：窗口 1–1440 分钟、阈值 1–100000 次、冷却时长 1–43200 分钟");
       return;
     }
     const configuredRows = autoRows
@@ -363,22 +363,22 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
           <div className="section-title-row">
             <Activity size={15} className="task-section-icon" aria-hidden="true" />
             <h3 id="task-overload-title">过载</h3>
-            <HelpTip label="过载设置说明">读取号池已有请求日志。统计频率在“号池与用量同步”中统一设置，当前固定格或累计任一达到阈值后，按降智状态与长效／轮转类型调整并发。账号的统计和自动调整开关分别开启。</HelpTip>
+            <HelpTip label="过载设置说明">读取号池已有请求日志。统计频率在“号池与用量同步”中统一设置。达到阈值后按配置降低并发或冷却；四种账号分类的独立规则在 Sub2API 设置的 PlanType 分级区域配置。</HelpTip>
           </div>
           <div className="task-overload-cooldown">
-            <h4 id="overload-auto-cooldown-title">四组过载并发策略</h4>
-            <FingerprintOverloadFields value={stateConcurrencies} enabled={stateEnabled} onChange={setStateConcurrencies} onEnabledChange={setStateEnabled} disabled={saving} />
+            <h4 id="overload-auto-cooldown-title">默认过载处理</h4>
+            <label className="settings-field"><span>默认过载处理方式</span><select aria-label="默认过载处理方式" value={overloadStrategy} disabled={saving} onChange={e => setOverloadStrategy(e.target.value)}><option value="reduce-concurrency">降并发</option><option value="cooldown">冷却</option></select></label>
             <div className="overload-rule-fields">
-              {[{ key: "windowMinutes", label: "过载统计窗口", unit: "分钟", max: 1440 }, { key: "threshold", label: "过载触发阈值", unit: "次", max: 100000 }].map(field => <label key={field.key} className="settings-field" htmlFor={`overload-rule-${field.key}`}>
+              {[{ key: "windowMinutes", label: "过载统计窗口", unit: "分钟", max: 1440 }, { key: "threshold", label: "过载触发阈值", unit: "次", max: 100000 }, overloadStrategy === 'reduce-concurrency' ? { key: "concurrency", label: "默认过载目标并发", unit: "", max: 10000 } : { key: "cooldownMinutes", label: "默认过载冷却时长", unit: "分钟", max: 43200 }].map(field => <label key={field.key} className="settings-field" htmlFor={`overload-rule-${field.key}`}>
                 <span>{field.label}</span><div><input id={`overload-rule-${field.key}`} type="number" min={1} max={field.max} step="1" value={overloadRule[field.key]} disabled={saving} onChange={event => setOverloadRule(current => ({ ...current, [field.key]: event.target.value }))} /><span>{field.unit}</span></div>
               </label>)}
             </div>
-            <p className="task-auto-empty">当前固定格达到 {overloadRule.threshold || "—"} 次，或图表累计达到 {overloadRule.threshold ? Number(overloadRule.threshold) * 3 : "—"} 次，按对应分类的开关和并发上限执行。</p>
+            <p className="task-auto-empty">当前固定格达到 {overloadRule.threshold || "—"} 次，或图表累计达到 {overloadRule.threshold ? Number(overloadRule.threshold) * 3 : "—"} 次触发处理。未配置分类规则或没有有效分类时使用默认处理；四组独立策略在 Sub2API 设置中配置。</p>
           </div>
           <details className="task-overload-advanced">
             <summary>过载操作并发</summary>
             <div className="task-two-fields">{OVERLOAD_SETTINGS_FIELDS.filter(field => field.key.endsWith("Concurrency")).map(monitoringField)}</div>
-            <div className="task-auto-empty">控制修改号池并发及失败重试的网络并发，默认 100；复用已有过载日志采集。</div>
+            <div className="task-auto-empty">控制过载处理及失败重试的网络并发，默认 100；复用已有过载日志采集。</div>
           </details>
         </section>
         <section className="task-auto-settings" aria-labelledby="task-auto-settings-title">

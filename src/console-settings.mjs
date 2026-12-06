@@ -20,7 +20,7 @@ export const TASK_AUTO_ACTION_LABELS = Object.freeze({
   upload: "上传到 Sub2API",
   "rotate-logout-reauthorize-upload": "一键轮换并上传",
   "enable-overload-detection": "自动开启过载检测",
-  "enable-overload-cooldown": "自动开启过载并发调整",
+  "enable-overload-cooldown": "自动开启过载处理",
   [IMPORT_FINGERPRINT_ACTION]: "导入后检测一次降智",
 });
 const LATE_TASK_AUTO_ACTIONS = ["enable-overload-detection", "enable-overload-cooldown", IMPORT_FINGERPRINT_ACTION];

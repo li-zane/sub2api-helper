@@ -16,6 +16,7 @@ import { createStaticFrontend } from "./static-frontend.mjs";
 import { createCredentialStore } from "./credential-store.mjs";
 import { createCliUaSettings } from "./codex-cli-ua.mjs";
 import { createCliRuntimeUpdates } from "./codex-cli-update.mjs";
+import { normalizeStateStrategies, stateStrategiesFor } from "../shared/overload-strategy.mjs";
 import { AccountLoginEmails, normalizeLoginEmail } from "./account-login-email.mjs";
 import { readAccountWebSession, writeAccountWebSession, webSessionPathForJob, inspectAccountWebSession, publicWebCredentialSync } from "./account-web-session.mjs";
 import { appendTimestampedAccountLog, hydrateAccountLog, readAccountLog, recordCredentialHistory, readCredentialHistory, writePrivateJsonAtomic } from "./account-history.mjs";
@@ -586,7 +587,16 @@ export function createConsoleApp(options = {}) {
     getConfig: () => sub2ApiSettingsConfig || sub2ApiMonitorConfig,
     backendIdentity: monitorBackendIdentity,
     getSettings: email => {
-      const settings = consoleSettings.current.overloadAutoCooldownSettings;
+      const defaults = consoleSettings.current.overloadAutoCooldownSettings;
+      const config = sub2ApiSettingsConfig || sub2ApiMonitorConfig;
+      const job = findJobByEmail(email);
+      const type = normalizePlanType(job && getJobPlanType(job) || "unknown").toLowerCase();
+      const binding = resolveSub2ApiProfileBinding(type);
+      const policies = binding ? sub2ApiProfiles.get(binding)?.fingerprintPoolPolicies : config?.fingerprintPoolPolicies;
+      const groups = policies?.[type]?.overload ?? (defaults.stateConcurrencies ? stateStrategiesFor(defaults) : null);
+      // Legacy global groups remain a migration fallback until a PlanType has
+      // its own saved rules. Unknown classifications use the default action.
+      const settings = groups ? { ...defaults, stateStrategies: groups } : defaults;
       return inspectionPaused(email) || [...jobs.forAccount(accountLoginEmails.key(email))].some(j => !j.deleted && j.codexEmailGate?.required)
         ? { ...settings, reauthorizeAfterCooldown: false } : settings;
     },
@@ -1634,7 +1644,7 @@ export function createConsoleApp(options = {}) {
       if (body.enabled && accountAutomationBlocked(job.email)) throw httpError(409, "账号已确认永久停用，自动冷却已关闭");
       if (body.enabled && !overloadCooldown.snapshot(job.email).configured) throw httpError(409, "请先配置 Sub2API 后端地址和管理员 API Key");
       if (body.enabled) await assertCodexMonitoringAllowed(job);
-      if (body.strategyOverride != null && consoleSettings.current.overloadAutoCooldownSettings.stateConcurrencies) throw httpError(400, "请在任务设置中配置四组过载并发及启用开关");
+      if (body.strategyOverride != null && (overloadCooldown.snapshot(job.email).settings.stateConcurrencies || overloadCooldown.snapshot(job.email).settings.stateStrategies)) throw httpError(400, "请在 Sub2API 设置中配置四组过载处理及启用开关");
       if (body.strategyOverride !== undefined && body.strategyOverride !== null
         && (typeof body.strategyOverride !== "object" || Array.isArray(body.strategyOverride))) throw httpError(400, "过载处理策略格式无效");
       try { await overloadCooldown.setEnabled(job.email, body.enabled, body.strategyOverride); }
@@ -5885,6 +5895,10 @@ export function createConsoleApp(options = {}) {
           ladder[tier] = parseOptionalSub2ApiInteger(values[tier], tierLabel + label, 0, 10000);
         }
         normalized[field] = ladder;
+      }
+      if (Object.hasOwn(policy, "overload")) {
+        try { normalized.overload = normalizeStateStrategies(policy.overload); }
+        catch (error) { throw httpError(400, error.message); }
       }
       policies[type] = normalized;
     }

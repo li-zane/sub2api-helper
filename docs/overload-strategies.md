@@ -1,45 +1,28 @@
-# 四组过载并发开关
+# 过载处理策略
 
-在“任务设置 → 过载”直接配置四组账号：
+在“任务设置 → 过载”配置默认处理方式（降并发或冷却）、默认目标并发、默认冷却时长、统计窗口和触发阈值。当前固定格达到阈值，或图表累计达到三倍阈值时触发。没有有效降智结论、没有长效／轮转标签或未配置分类策略时，采用默认处理。
 
-| 分类 | 配置字段 |
+在“Sub2API 配置 → 配置方案 → 按 PlanType 指纹分池策略”中，四组过载策略与分级并发、分级优先级放在一起。先选择方案和 PlanType，每组独立设置：
+
+| 分类 | 字段 |
 | --- | --- |
 | 降智长效 | mismatchedLongTerm |
 | 不降智长效 | matchedLongTerm |
 | 降智轮转 | mismatchedRotation |
 | 不降智轮转 | matchedRotation |
 
-每组只有一个启用开关和一个并发上限。关闭组后保留该组账号当前并发，不执行新的过载并发调整；其他组继续按各自开关执行。并发值保留，重新开启后仍可使用。四个上限都是 1–10000 的整数，当前并发已经更低时保留原值。
+每组包含启用开关、处理方式、目标并发或冷却时长。关闭某组后跳过该组处理，其余组继续运行。降低并发的目标为 1–10000，当前并发已经更低时保留原值；冷却时长为 1–43200 分钟。冷却只暂停本功能管理的号池记录，到期恢复。已开始的冷却继续遵循记录下来的时长。
 
-“跟随全局”和单账号覆盖入口已移除，四组规则在任务设置统一配置。已有单账号覆盖在四组模式下不生效，不能绕过组开关。账号原有的统计和自动调整开关继续决定是否参与自动处理。
+四组规则按 Sub2API 配置方案和 PlanType 保存，账号使用其 PlanType 绑定的方案；未绑定时使用当前方案。分类规则优先于默认规则，已有单账号覆盖不能绕过分类规则。账号的过载统计和自动处理开关继续独立决定是否参与处理。读取已有检测结论不会额外发起模型请求。
 
-过载达到当前固定格阈值，或累计次数阈值后，读取账号有效降智结论和“时效”标签选择对应组。缺少有效结论、未标记长效／轮转、组开关关闭时跳过。读取结论不额外发起模型检测。
-
-组开关关闭后，之前尚未完成的调整会在重试时取消，重启后也遵循当前开关。重新开启允许重新判断此前已取消的操作。相同统计格内已经完成的相同分类与上限不会重复执行。关闭开关不会主动提高已经降低的并发。
-
-开关与并发值分别按组保存，只提交编辑过的字段；多个页面编辑不同组时会保留各自修改。
-
-全局接口：`POST /api/task-settings`。
+默认规则通过 `POST /api/task-settings` 的 `overloadAutoCooldown` 保存，字段为 `strategy`、`concurrency`、`cooldownMinutes`、`windowMinutes` 和 `threshold`。四组规则通过已有 `POST /api/sub2api/settings` 保存到 `profiles[].fingerprintPoolPolicies[planType].overload`，其中每组的结构为：
 
 ```json
-{
-  "overloadAutoCooldown": {
-    "stateConcurrencies": {
-      "mismatchedLongTerm": 1,
-      "matchedLongTerm": 6,
-      "mismatchedRotation": 2,
-      "matchedRotation": 8
-    },
-    "stateEnabled": {
-      "mismatchedLongTerm": true,
-      "matchedLongTerm": true,
-      "mismatchedRotation": false,
-      "matchedRotation": true
-    }
-  }
-}
+{"enabled":true,"strategy":"cooldown","concurrency":1,"cooldownMinutes":30}
 ```
 
-支持单组补丁，例如 `{"overloadAutoCooldown":{"stateEnabled":{"matchedLongTerm":false}}}`，其他组保持原值。旧配置未保存开关时，四组默认开启。
+处理方式支持 `cooldown` 和 `reduce-concurrency`。旧版任务设置里的 `stateConcurrencies`、`stateEnabled` 作为迁移兼容保留；尚未保存分类规则的 PlanType 延续旧上限和开关，界面也会以旧值初始化。保存该 PlanType 的独立规则后，以 Sub2API 设置为准。
 
-验证：`npm run test:overload-strategies`。页面验证：`UI_TEST_SCRIPT=test/overload-strategies.browser.js node test/run-ui-regressions.mjs`。
+尚未完成的降并发会在重试前核对当前策略；组关闭、分类改变或切换为冷却后取消旧调整。重启保留策略、冷却期限和恢复意图，相同格内不会重复执行已经完成的同一降并发操作。
+
+验证：`npm run test:overload-strategies`。界面验证：`npm run test:ui:overload`。

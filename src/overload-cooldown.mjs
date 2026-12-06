@@ -25,7 +25,7 @@ export function normalizeOverloadCooldown(value = DEFAULT_OVERLOAD_COOLDOWN) {
     settings[key] = value[key];
   }
   const strategy = normalizeOverloadStrategy(value);
-  for (const key of ["strategy", "concurrency", "fingerprintStrategies", "stateConcurrencies", "stateEnabled"]) if (Object.hasOwn(value, key) || key === "fingerprintStrategies" && value.strategy === "by-fingerprint") settings[key] = strategy[key];
+  for (const key of ["strategy", "concurrency", "fingerprintStrategies", "stateConcurrencies", "stateEnabled", "stateStrategies"]) if (Object.hasOwn(value, key) || key === "fingerprintStrategies" && value.strategy === "by-fingerprint") settings[key] = strategy[key];
   return settings;
 }
 
@@ -90,7 +90,7 @@ export class OverloadCooldown {
       windowStart: entry?.windowStart || null, windowEnd: entry?.windowEnd || null,
       settings: { ...settings },
       effectiveStrategy: this.responseFor(email),
-      strategyOverride: settings.stateConcurrencies ? null : entry?.strategyOverride || null,
+      strategyOverride: settings.stateConcurrencies || settings.stateStrategies ? null : entry?.strategyOverride || null,
       concurrencyAdjustment: entry?.concurrencyAdjustment ? structuredClone(entry.concurrencyAdjustment) : null,
       operation: entry?.operation ? { ...entry.operation,
         status: entry.operation.finishedAt ? entry.operation.status : entry.phase,
@@ -101,7 +101,7 @@ export class OverloadCooldown {
 
   settingsFor(email) {
     const base = this.getSettings(email), override = this.accounts.get(email.toLowerCase())?.strategyOverride;
-    return base.stateConcurrencies ? { ...base } : { ...base, ...override };
+    return base.stateConcurrencies || base.stateStrategies ? { ...base } : { ...base, ...override };
   }
 
   responseFor(email) {
@@ -308,7 +308,7 @@ export class OverloadCooldown {
 
   typeAllowed(email) {
     const type = this.getValidity(email), rule = this.settingsFor(email);
-    if (rule.stateConcurrencies) return true;
+    if (rule.stateConcurrencies || rule.stateStrategies) return true;
     return type === "长效" ? rule.longTerm !== false : type === "轮转" ? rule.rotating !== false : true;
   }
 
@@ -372,12 +372,13 @@ export class OverloadCooldown {
         // Commit ownership before changing remote scheduling, as in restart recovery.
         const startedAt = new Date(this.now()).toISOString();
         const logoutBeforeCooldown = settings.reauthorizeAfterCooldown === true && typeof this.afterPause === "function";
-        const coolingUntil = logoutBeforeCooldown ? null : new Date(this.now() + settings.cooldownMinutes * 60_000).toISOString();
+        const cooldownMinutes = response.cooldownMinutes ?? settings.cooldownMinutes;
+        const coolingUntil = logoutBeforeCooldown ? null : new Date(this.now() + cooldownMinutes * 60_000).toISOString();
         await this.update(email, { backend, phase: "pausing", resumeAccountIds: targets,
-          logoutBeforeCooldown, cooldownMinutes: settings.cooldownMinutes,
+          logoutBeforeCooldown, cooldownMinutes,
           resetRequestId: logoutBeforeCooldown ? crypto.randomUUID() : null, coolingUntil,
           operation: { id: crypto.randomUUID(), startedAt, coolingStartedAt: logoutBeforeCooldown ? null : startedAt,
-            until: coolingUntil, cooldownMinutes: settings.cooldownMinutes,
+            until: coolingUntil, cooldownMinutes,
             windowMinutes, windowCount: point.count, threshold: settings.threshold,
             historyCount: history, historyMinutes: grid.historyMinutes, historyThreshold: settings.threshold * 3,
             windowStart: point.start, windowEnd: point.end, triggerReason, fingerprintStatus: response.fingerprintStatus, finishedAt: null } });
