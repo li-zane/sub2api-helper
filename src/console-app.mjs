@@ -15,6 +15,7 @@ import { createDirectPublicIpReader } from "./direct-public-ip.mjs";
 import { createStaticFrontend } from "./static-frontend.mjs";
 import { createCredentialStore } from "./credential-store.mjs";
 import { createCliUaSettings } from "./codex-cli-ua.mjs";
+import { createCliRuntimeUpdates } from "./codex-cli-update.mjs";
 import { AccountLoginEmails, normalizeLoginEmail } from "./account-login-email.mjs";
 import { readAccountWebSession, writeAccountWebSession, webSessionPathForJob, inspectAccountWebSession, publicWebCredentialSync } from "./account-web-session.mjs";
 import { appendTimestampedAccountLog, hydrateAccountLog, readAccountLog, recordCredentialHistory, readCredentialHistory, writePrivateJsonAtomic } from "./account-history.mjs";
@@ -233,7 +234,9 @@ export function createConsoleApp(options = {}) {
   });
   const accountTagCatalog = createAccountTagCatalog(path.join(OUTPUT_ROOT, "account-tag-options.json"));
   const cliUaSettings = createCliUaSettings({ root: path.join(OUTPUT_ROOT, "codex-cli-profiles"),
-    getConfig: () => sub2ApiSettingsConfig, ...(options.cliUaProbe ? { probe: options.cliUaProbe } : {}) });
+    getConfig: () => sub2ApiSettingsConfig, getAuthMode: () => consoleSettings.current.codexAuthMode,
+    ...(options.cliUaProbe ? { probe: options.cliUaProbe } : {}) });
+  const cliRuntimeUpdates = options.cliRuntimeUpdates || createCliRuntimeUpdates({ root: path.join(OUTPUT_ROOT, "codex-cli-profiles"), onUpdated: () => cliUaSettings.invalidate() });
   const book = new OperationsBook(path.join(OUTPUT_ROOT, "helper-operations.sqlite"));
   let proxyObservationSequence = 0;
   const poolKey = config => String(config?.baseUrl || "").trim().replace(/\/+$/, "");
@@ -893,7 +896,7 @@ export function createConsoleApp(options = {}) {
       const busyWorkers = chatStore.work.size + Number(Boolean(financeWork)) + Number(iproyal.status().running) + admittedWrites + emailJobLocks.size + activeWebSessionChecks + manualWebSessionCheckOperations.size
         + sessionResetStarts.size + poolRefreshOperations.size + sub2ApiAutoRepairPromises.size + accountSecurityChecks.size
         + modelFingerprint.inFlight.size + modelFingerprint.runningTasks.size + accountDataSyncOperations.size + Number(Boolean(proxyRotation.running)) + proxyDiagnostics.pending.size
-        + [webSessionMonitor.running, modelFingerprint.ticking, overloadMonitor.running, overloadCooldown.running, degradationCooldown.running, sub2ApiMonitorPromise].filter(Boolean).length;
+        + [cliRuntimeUpdates.running, webSessionMonitor.running, modelFingerprint.ticking, overloadMonitor.running, overloadCooldown.running, degradationCooldown.running, sub2ApiMonitorPromise].filter(Boolean).length;
       sendJson(res, 200, { paused: dispatchPaused(), ready: dispatchStarted && !shuttingDown, busyJobs, busyWorkers });
       return;
     }
@@ -910,13 +913,22 @@ export function createConsoleApp(options = {}) {
   }
 
   async function dispatchApi(req, res, requestUrl) {
-    if (req.method === "POST" && ["/api/codex-cli/ua/read", "/api/codex-cli/ua/sync"].includes(requestUrl.pathname)) {
+    if (req.method === "POST" && ["/api/codex-cli/ua/read", "/api/codex-cli/ua/sync", "/api/codex-cli/ua/gateway"].includes(requestUrl.pathname)) {
       if (["cross-site", "same-site"].includes(req.headers["sec-fetch-site"])) throw httpError(403, "请从当前控制台管理 UA");
       const body = await readJson(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError(400, "UA 请求格式错误");
       sendJson(res, 200, requestUrl.pathname.endsWith("/sync") ? await cliUaSettings.sync(body)
-        : await cliUaSettings.read({ refreshCli: body.refreshCli === true }));
+        : requestUrl.pathname.endsWith("/gateway") ? await cliUaSettings.saveGateway(body)
+          : await cliUaSettings.read({ refreshCli: body.refreshCli === true, ...(typeof body.includeCli === "boolean" ? { includeCli: body.includeCli } : {}) }));
       return;
+    }
+    if (req.method === "GET" && requestUrl.pathname === "/api/codex-cli/runtime") { sendJson(res, 200, await cliRuntimeUpdates.snapshot()); return; }
+    if (req.method === "POST" && ["/api/codex-cli/runtime/check", "/api/codex-cli/runtime/update"].includes(requestUrl.pathname)) {
+      if (["cross-site", "same-site"].includes(req.headers["sec-fetch-site"])) throw httpError(403, "请从当前控制台更新 Codex 环境");
+      const body = await readJson(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw httpError(400, "Codex 更新请求格式错误");
+      sendJson(res, requestUrl.pathname.endsWith("/update") ? 202 : 200,
+        requestUrl.pathname.endsWith("/update") ? await cliRuntimeUpdates.update(body) : await cliRuntimeUpdates.check()); return;
     }
     if (requestUrl.pathname === "/api/project-update" && req.method==="GET") {
       sendJson(res,200,await projectUpdates.snapshot());return;
@@ -12366,6 +12378,7 @@ export function createConsoleApp(options = {}) {
       sub2ApiRecoveryPending = null;
       for (const controller of sub2ApiRequestControllers) controller.abort();
       await Promise.allSettled([
+        cliRuntimeUpdates.stop(),
         overloadMonitor.stop(),
         overloadCooldown.stop(),
         degradationCooldown.stop(),

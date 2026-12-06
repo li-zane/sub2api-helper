@@ -100,8 +100,13 @@ export async function readGatewayUserAgent(config, { fetchImpl = fetch } = {}) {
 }
 
 export async function syncCliUserAgent(config, userAgent, { root, fetchImpl = fetch, expectedPreviousUserAgent, assertCurrent = () => {} } = {}) {
-  const url = gatewayUrl(config);
   validateCliUserAgent(userAgent);
+  return setGatewayUserAgent(config, userAgent, { root, fetchImpl, expectedPreviousUserAgent, assertCurrent });
+}
+
+export async function setGatewayUserAgent(config, userAgent, { root, fetchImpl = fetch, expectedPreviousUserAgent, assertCurrent = () => {} } = {}) {
+  const url = gatewayUrl(config);
+  if (typeof userAgent !== "string" || userAgent.length > 512 || /[^\x20-\x7e]/.test(userAgent)) throw fail("号池 UA 必须是最多 512 字符的单行文本");
   return withCliLock(root, `gateway:${url}`, async () => {
     const request = (method, body) => requestGatewaySettings(config, method, body, fetchImpl);
     assertCurrent();

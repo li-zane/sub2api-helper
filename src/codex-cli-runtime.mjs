@@ -5,9 +5,10 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { CLI_CALLBACK_SCRIPT } from "./codex-cli-callback.mjs";
+import { readCliImage } from "./codex-cli-image.mjs";
 
-export const CODEX_CLI_VERSION = "0.165.0";
-export const CODEX_CLI_IMAGE = `sub2api-helper/codex-cli:${CODEX_CLI_VERSION}`;
+import { CODEX_CLI_VERSION, CODEX_CLI_IMAGE } from "./codex-cli-image.mjs";
+export { CODEX_CLI_VERSION, CODEX_CLI_IMAGE };
 const fail = (message) => new Error(`CODEX_CLI: ${message}`);
 const CONTAINER_CLEANUP_TIMEOUT_MS = 10_000;
 const CONTAINER_CLEANUP_POLL_MS = 100;
@@ -83,7 +84,7 @@ function dockerEnv(proxyUrl) {
   return env;
 }
 
-export function cliContainerArgs(profile, { proxyUrl, workspaceId } = {}) {
+export function cliContainerArgs(profile, { proxyUrl, workspaceId, image = CODEX_CLI_IMAGE } = {}) {
   return ["create", "--rm", "--interactive", "--init", "--pull=never", "--name", profile.container,
     "--hostname", profile.hostname, "--user=1000:1000", "--read-only", "--cap-drop=ALL",
     "--security-opt=no-new-privileges", "--log-driver=none", "--add-host=host.docker.internal:host-gateway",
@@ -92,7 +93,7 @@ export function cliContainerArgs(profile, { proxyUrl, workspaceId } = {}) {
     "--tmpfs", "/home/node/.codex:rw,nodev,nosuid,noexec,uid=1000,gid=1000,mode=0700,size=128m",
     "--env", "CODEX_HOME=/home/node/.codex", "--env", "NO_PROXY",
     ...(proxyUrl ? ["--env", "HTTP_PROXY", "--env", "HTTPS_PROXY", "--env", "ALL_PROXY"] : []),
-    CODEX_CLI_IMAGE, "-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"',
+    image, "-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"',
     ...(workspaceId ? ["-c", `forced_chatgpt_workspace_id=${JSON.stringify(workspaceId)}`] : []),
     "app-server"];
 }
@@ -156,6 +157,8 @@ export async function deliverCliCallbackToContainer(id, callbackUrl, { env, onPr
 }
 
 export async function openCliSession(profile, options = {}) {
+  const selected = options.image ? { image: options.image, version: options.version || CODEX_CLI_VERSION } : await readCliImage(profile.root);
+  options = { ...options, image: selected.image };
   const env = dockerEnv(options.proxyUrl);
   // Save the returned ID before attaching. Failed creates must never remove
   // another process's container with the same account name.
@@ -240,7 +243,7 @@ export async function openCliSession(profile, options = {}) {
     },
   };
   try {
-    const initialized = await request("initialize", { clientInfo: { name: "codex_cli_rs", version: CODEX_CLI_VERSION } });
+    const initialized = await request("initialize", { clientInfo: { name: "codex_cli_rs", version: selected.version } });
     session.userAgent = initialized.userAgent;
     child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
     return session;

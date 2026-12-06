@@ -18,5 +18,5 @@ try {
   await session.request("account/login/cancel", { loginId: login.loginId });
   userAgent = session.userAgent;
 } finally { await session.close(); }
-console.log(JSON.stringify({ status: "CODEX_CLI_READY", version: CODEX_CLI_VERSION,
+console.log(JSON.stringify({ status: "CODEX_CLI_READY", version: /^codex_cli_rs\/(\d+\.\d+\.\d+) /.exec(userAgent)?.[1] || CODEX_CLI_VERSION,
   loggedIn: false, authUrlGenerated: true, containerRemoved: true, userAgent }));

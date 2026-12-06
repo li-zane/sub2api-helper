@@ -297,7 +297,7 @@ export function TaskSettingsDialog({ settings, availablePlanTypes, planTypeMappi
               />
             </label>
             {codexAuthMode === "cli" && <p className="cli-auth-note">每次授权使用独立临时环境，凭据导出后清理；授权不再读写网关 UA。</p>}
-            {request && <CodexCliUaSettings request={request} disabled={saving} onSyncBusy={setUaSyncing} />}
+            {request && <CodexCliUaSettings request={request} authMode={codexAuthMode} disabled={saving} onSyncBusy={setUaSyncing} />}
           </div>
         </section>
         <section className="task-auto-settings" aria-labelledby="proxy-rotation-title">

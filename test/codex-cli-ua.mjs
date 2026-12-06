@@ -60,5 +60,18 @@ try {
   assert.equal(missing.cli.userAgent, null); assert(missing.cli.error); assert(!JSON.stringify(missing).includes("secret CLI stderr"));
   config = null; const unconfigured = await service.read(); assert.equal(unconfigured.gateway.configured, false);
   await assert.rejects(service.sync(input(snapshot)), { status: 409 });
+  config = { baseUrl: 'http://gateway.invalid', adminApiKey: 'private-admin-key' }; probeFailure = true;
+  let mode = 'sub2api';
+  const independent = createCliUaSettings({ root, getConfig: () => config, getAuthMode: () => mode, fetchImpl,
+    probe: async () => { throw Error('CLI should not be needed for Sub2API authorization'); } });
+  const independentRead = await independent.read();
+  assert.equal(independentRead.matches, null); assert.equal(independentRead.cli.skipped, true); assert.equal(independentRead.cli.error, null);
+  const independentResult = await independent.saveGateway({ contextId: independentRead.contextId, gatewayUserAgent: independentRead.gateway.userAgent, userAgent: 'gateway-independent-UA/2' });
+  assert.equal(independentResult.gateway.userAgent, 'gateway-independent-UA/2'); assert.equal(independentResult.matches, null);
+  assert.equal(settings.site_name, 'preserve');
+  await assert.rejects(independent.saveGateway({ contextId: independentRead.contextId, gatewayUserAgent: independentResult.gateway.userAgent, userAgent: 'bad\r\nheader' }));
+  await assert.rejects(independent.saveGateway({ contextId: independentRead.contextId, gatewayUserAgent: 'stale', userAgent: 'other' }), { status: 409 });
+  mode = 'cli'; await assert.rejects(independent.saveGateway({ contextId: independentRead.contextId, gatewayUserAgent: independentResult.gateway.userAgent, userAgent: 'other' }), { status: 409 });
+  console.log('CLI_UA_INDEPENDENT_PASS Sub2API mode needs no local CLI; independent UA write/readback; preserved gateway fields; no mismatch; strict header validation; stale mode/value rejection');
   console.log("CLI_UA_SETTINGS_PASS read-only comparison, shared probe/cache, refresh/expiry, manual sync, idempotency, stale config/UA rejection, field preservation, readback, errors, cleanup");
 } finally { await fs.rm(root, { recursive: true, force: true }); }

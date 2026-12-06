@@ -47,9 +47,25 @@ npm run codex:check
 
 `tokens.account_id` 映射到 `credentials.chatgpt_account_id`，不会用 JWT 的 `sid` 代替工作区 ID。access/refresh/id token 原样保留；过期时间、套餐及用户 ID 从相应声明读取。字段一致性校验不等于对本地 JWT 的独立签名验证。
 
-任务设置显示当前 CLI UA 和号池 UA，并提供“重新读取”“同步 CLI UA 到号池”按钮。打开设置仅做对比读取；CLI 探针只执行 `initialize`，不生成授权链接、不登录账号，结束后销毁临时容器。探测结果在 Helper 进程中缓存 10 分钟，并发读取共用一次探测；重新读取会强制刷新，失败不显示旧缓存为当前值。
+任务设置显示 CLI UA 和号池 UA。选择并保存“Sub2API 授权”后，号池 UA 独立配置，无需与 Helper 的 Codex 登录环境一致；打开设置不启动 CLI 探针，也不提示 UA 不匹配。“保存号池 UA”直接更新号池并读回验证，可在本机 Docker 不可用时使用。选择 CLI 授权时仍提供“同步 CLI UA 到号池”。所有 UA 修改均为手动操作，不随授权或容器更新自动执行。
 
-UA 使用 CLI `initialize` 实际返回的 `userAgent`。仅手动点击同步时写入 Sub2API 全局 `openai_codex_user_agent`，立即生效，不依赖“保存设置”，也不改变授权方式。服务端使用自己的探测值，不接受浏览器任意指定 UA；号池配置或已展示的 UA 变更时，要求重新读取确认。由于设置接口 PUT 对部分旧字段采用整体保存语义，会先 GET 全部设置、合并 UA、PUT 保存并再次 GET 核对。其他管理客户端同时编辑设置时应避免与同步重叠；该接口没有原子字段更新保证。旧 UA 与同步时间保存在不含账号 token 的 `gateway-ua-last-sync.json`。
+点击“重新读取”可以主动读取本机环境 UA。CLI 探针只执行 `initialize`，不生成授权链接、不登录账号，结束后销毁临时容器。探测结果在 Helper 进程中缓存 10 分钟，并发读取共用一次探测；重新读取强制刷新，环境更新成功后清除缓存。
+
+同步 CLI UA 使用 `initialize` 返回值；Sub2API 模式的独立 UA 接受最多 512 字符的可打印单行文本（空值清除配置）。修改 Sub2API 全局 `openai_codex_user_agent` 立即生效，不依赖“保存设置”，不改变授权方式。号池配置、授权方式或已展示的 UA 变化时，要求重新读取。设置接口先 GET 全部设置、合并 UA、PUT 保存并再次 GET 核对，保留其他字段；其他管理客户端同时编辑时应避免与同步重叠。旧 UA 与同步时间保存在不含账号 token 的 `gateway-ua-last-sync.json`。
+
+## 更新 Codex 登录环境
+
+任务设置 → Codex User-Agent 下方提供“检查 Codex 更新”和“更新 Codex 环境”。检查的是本项目已经构建验证并发布的 Linux x64 容器包。点击更新后由服务端下载、校验、导入并探测；成功才切换新授权任务使用的镜像 ID。正在运行的授权容器继续工作，号池 UA、授权方式和账号凭据保持原值。关闭设置窗口不取消更新，重新打开可查看进度。失败时保留原环境，显示错误并可重新检查。
+
+运行环境状态位于 `codex-cli-profiles/cli-runtime.json`，保存当前版本、不可变 Docker 镜像 ID、实际 UA 和上一环境。未配置该记录时继续使用源码固定的初始镜像。更新要求服务用户可访问 Linux x64 Docker daemon；x3 沿用 rootless daemon，不在服务器运行 npm 或 Docker build。
+
+维护者先执行 GitHub 的 **Publish Codex runtime** 工作流发布镜像。`version` 填稳定版本号，留空选择官方 npm 最新稳定版。工作流使用固定摘要的 Node 基础镜像、生成 npm 完整性锁文件，构建官方 CLI，检查空账号和授权链接生成／取消及容器清理后，发布不可覆盖的 `codex-cli-v<版本>` Release。产物是 `codex-cli-linux-x64.tar.gz` 和 `codex-cli-runtime.json`。已有版本的发布不会被覆盖，也不会改变 Helper 正式版本渠道。
+
+控制台只接受个人仓库的上述版本化发布，核对 GitHub 资产摘要、下载大小、SHA256、导入后镜像 ID 和实际运行 UA；浏览器不能提交镜像地址、命令或任意镜像 ID。镜像验证只初始化新环境；工作流探测生成并取消链接，不授权真实账号。
+
+接口：`GET /api/codex-cli/runtime`、`POST /api/codex-cli/runtime/check`、`POST /api/codex-cli/runtime/update`（请求体 `{"version":"0.174.0"}`）。接口沿用控制台认证，写入拒绝跨站请求。更新需要先检查版本，并在执行前重新核实发布信息。
+
+本地构建验证（不发布）：`node tools/codex-cli/publish-runtime.mjs 0.174.0`；验证真实导入及新旧会话共存：`node test/codex-cli-update-docker.mjs`。产物保存在忽略目录 `release-dist/codex/`。
 
 源码回退不会撤销网关 UA 或删除 Helper 的导出凭据。此前版本创建的持久卷也不会被新代码批量删除；本版本的新授权任务全部使用一次性 tmpfs。
 

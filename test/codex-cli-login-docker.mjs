@@ -8,6 +8,8 @@ import path from "node:path";
 import http from "node:http";
 import { CODEX_CLI_IMAGE, CODEX_CLI_VERSION, cliContainerArgs, deliverCliCallbackToContainer } from "../src/codex-cli-runtime.mjs";
 import { runCliOAuth } from "../src/codex-cli-oauth.mjs";
+const fixtureImage = process.env.CODEX_RUNTIME_TEST_IMAGE || CODEX_CLI_IMAGE;
+const fixtureVersion = process.env.CODEX_RUNTIME_TEST_VERSION || CODEX_CLI_VERSION;
 
 // The official pinned CLI runs with no network. A local issuer inside the same
 // container supplies synthetic tokens so the real callback/server lifecycle is
@@ -68,8 +70,8 @@ async function testLogin(rejectToken) {
         return { callbackUrl: callback.href };
       },
       openSession: async (profile, options) => {
-        const args = cliContainerArgs(profile, options);
-        args.splice(args.indexOf(CODEX_CLI_IMAGE), 0, "--network=none", "--env", `CODEX_APP_SERVER_LOGIN_ISSUER=${issuer}`);
+        const args = cliContainerArgs(profile, { ...options, image: fixtureImage });
+        args.splice(args.indexOf(fixtureImage), 0, "--network=none", "--env", `CODEX_APP_SERVER_LOGIN_ISSUER=${issuer}`);
         args.splice(args.length - 1, 0, "-c", `chatgpt_base_url=${JSON.stringify(issuer)}`);
         id = await docker(args); containers.push(id);
         const description = JSON.parse(await docker(["inspect", id]))[0];
@@ -85,7 +87,7 @@ async function testLogin(rejectToken) {
             if (message.error) item.reject(new Error("FIXTURE_RPC_ERROR")); else item.resolve(message.result);
           } else if (message.method === "account/login/completed") completed.set(message.params.loginId, message.params);
         });
-        const init = await request("initialize", { clientInfo: { name: "codex_cli_rs", version: CODEX_CLI_VERSION } });
+        const init = await request("initialize", { clientInfo: { name: "codex_cli_rs", version: fixtureVersion } });
         child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
         assert.equal((await request("account/read", {})).account, null, "new CLI has no saved login");
         await docker(["exec", "--detach", id, "node", "-e", mockIssuer(rejectToken)]);
@@ -120,7 +122,7 @@ async function testLogin(rejectToken) {
       assert.equal(converted.account.credentials.chatgpt_account_id, "mock-workspace");
       assert.equal(converted.account.credentials.email, email);
       assert.equal(converted.account.credentials.access_token, tokens.access_token);
-      assert.match(converted.account.extra.codex_cli_user_agent, /^codex_cli_rs\/0\.165\.0 /);
+      assert(converted.account.extra.codex_cli_user_agent.startsWith(`codex_cli_rs/${fixtureVersion} `));
       assert.equal(bridge.callbackStatus, 302); assert.equal(bridge.successStatus, 200);
       assert.equal(bridge.followedSuccess, true);
       assert.equal(completed.size, 1); assert.equal([...completed.values()][0].success, true);
@@ -139,7 +141,7 @@ try {
   await testLogin(false);
   await testLogin(true);
   for (const id of containers) assert.equal(await docker(["ps", "--all", "--quiet", "--filter", `id=${id}`]), "");
-  console.log("CLI_LOGIN_DOCKER_PASS image=0.165.0 network=none syntheticTokens=true remaining=0");
+  console.log(`CLI_LOGIN_DOCKER_PASS image=${fixtureVersion} network=none syntheticTokens=true remaining=0`);
 } finally {
   gateway.closeAllConnections(); await new Promise(resolve => gateway.close(resolve));
   await fs.rm(root, { recursive: true, force: true });

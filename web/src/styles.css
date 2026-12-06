@@ -8623,6 +8623,9 @@ select option {
 .cli-ua-error { margin: 8px 0; color: var(--danger, #b91c1c); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .cli-ua-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .cli-ua-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; }
+.task-settings-dialog .cli-ua-editor { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px; }
+.task-settings-dialog .cli-ua-editor input[type="text"] { width: 100%; max-width: 100%; min-width: 0; text-align: left; height: 36px; padding-inline: 10px; }
+.cli-runtime-settings { min-width: 0; padding-block: 12px; }
 @media (max-width: 480px) { .cli-ua-actions button { flex: 1 1 100%; } }
 
 .task-settings-dialog .task-auth-mode-field {

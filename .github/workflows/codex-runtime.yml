@@ -1,0 +1,49 @@
+name: Publish Codex runtime
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Stable @openai/codex version (empty selects npm latest)'
+        required: false
+        type: string
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: helper-codex-runtime
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Build and probe official Codex runtime
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: node tools/codex-cli/publish-runtime.mjs "$REQUESTED_VERSION"
+      - name: Verify login and failed-login contracts without network
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CODEX_RUNTIME_TEST_IMAGE=$(node -p "require('./release-dist/codex/codex-cli-runtime.json').image")
+          export CODEX_RUNTIME_TEST_VERSION=$(node -p "require('./release-dist/codex/codex-cli-runtime.json').version")
+          node test/codex-cli-login-docker.mjs
+      - name: Publish immutable runtime assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./release-dist/codex/codex-cli-runtime.json').version")
+          tag="codex-cli-v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Keeping existing immutable $tag"
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --latest=false --title "Codex CLI $version" \
+            --notes "Verified Linux x64 Codex CLI runtime; version and SHA256 are recorded in codex-cli-runtime.json." \
+            release-dist/codex/codex-cli-linux-x64.tar.gz release-dist/codex/codex-cli-runtime.json
