@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import crypto from "node:crypto";
+import { writePrivateJsonAtomic } from "./account-history.mjs";
 
 const pending = new Set(["queued", "recovering_web", "logging_out", "cooling", "authorizing", "syncing"]);
 export function sessionResetPending(state) { return pending.has(state?.status); }
@@ -42,10 +42,7 @@ export class AccountSessionResets {
       const previous = this.accounts.get(email), next = changes === null ? null : { ...previous, ...changes };
       if (next) this.accounts.set(email, next); else this.accounts.delete(email);
       try {
-        await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-        const temporary = `${this.filePath}.tmp`;
-        await fs.writeFile(temporary, JSON.stringify({ version: 1, accounts: Object.fromEntries(this.accounts) }, null, 2) + "\n", { mode: 0o600 });
-        await fs.rename(temporary, this.filePath);
+        await writePrivateJsonAtomic(this.filePath, { version: 1, accounts: Object.fromEntries(this.accounts) });
       } catch (error) { if (previous) this.accounts.set(email, previous); else this.accounts.delete(email); throw error; }
       return next;
     });
