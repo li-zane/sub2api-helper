@@ -24,6 +24,12 @@ for(const response of [{acknowledged:false},{acknowledged:true},{rejected:true},
 let writes=0,reads=0;const controller=new AbortController();
 await assert.rejects(confirmTotpDisable({signal:controller.signal,disable:async()=>{writes++;return{}},readInfo:async()=>{reads++;return enabled},persist:async()=>{},wait:async()=>controller.abort()}),{name:'AbortError'});
 assert.equal(writes,1);assert.equal(reads,1);
+for (const status of [400,401,403,429,500]) {
+  let reads=0;
+  const failure=Object.assign(new Error('explicit HTTP failure'),{status});
+  await assert.rejects(confirmTotpDisable({disable:async()=>{throw failure},readInfo:async()=>{reads++;return disabled},persist:async()=>{},wait:async()=>{}}),error=>error===failure);
+  assert.equal(reads,0,'explicit HTTP failures retain authentication/error recovery');
+}
 await assert.rejects(confirmTotpDisable({disable:async()=>({}),readInfo:async()=>enabled,persist:async()=>{throw Error('disk failure')},wait:async()=>{throw Error('must not wait before persistence')}}),/disk failure/);
 for(const status of['queued','working','mfa_otp','totp_setup_otp','finalizing'])assert.equal(totpRotationView({status,lastOperationType:'replace_2fa',totpRotationIncomplete:true}).state,'running');
 assert.equal(totpRotationView({status:'completed',totpRotationIncomplete:true}).state,'incomplete');

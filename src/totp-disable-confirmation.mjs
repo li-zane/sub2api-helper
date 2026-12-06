@@ -16,7 +16,12 @@ export async function confirmTotpDisable({ disable, readInfo, persist, signal,
   signal?.throwIfAborted();
   let reply;
   try { reply = await disable(); }
-  catch { await uncertain(); }
+  catch (error) {
+    await uncertain();
+    // Preserve explicit HTTP/auth failures for the existing reauthentication
+    // workflow. Only an uncertain transport response needs reconciliation.
+    if (Number.isInteger(error?.status) || error?.name === 'AbortError') throw error;
+  }
   let state = null;
   for (let attempt = 0; attempt <= CONFIRM_DELAYS_MS.length; attempt++) {
     signal?.throwIfAborted();
