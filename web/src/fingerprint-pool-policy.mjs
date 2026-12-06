@@ -58,7 +58,7 @@ export function policyToDraft(policy) {
     enabled: normalized[field].enabled,
     ...mapPoolTiers(key => String(normalized[field][key] ?? "")),
   }));
-  if (normalized.overload) draft.overload = Object.fromEntries(Object.entries(normalized.overload).map(([key, rule]) => [key, { ...rule, concurrency: String(rule.concurrency), cooldownMinutes: String(rule.cooldownMinutes) }]));
+  if (normalized.overload) draft.overload = Object.fromEntries(Object.entries(normalized.overload).map(([key, rule]) => [key, { ...rule, concurrency: String(rule.concurrency), cooldownMinutes: String(rule.cooldownMinutes), ...(Object.hasOwn(rule, 'reductionMinutes') ? { reductionMinutes: String(rule.reductionMinutes) } : {}) }]));
   return draft;
 }
 
@@ -114,6 +114,11 @@ export function validatePolicyDraft(draft) {
           errors[input] = `请输入 1–${max} 的整数`;
           firstErrorField ??= input;
         }
+        if (rule.strategy === 'reduce-concurrency' && (draft.__badInputs?.[`overload.${key}.reductionMinutes`] || parseIntegerInRange(rule.reductionMinutes ?? 0, 0, 43200) === null)) {
+          const input = `overload.${key}.reductionMinutes`;
+          errors[input] = '请输入 0–43200 的整数，0 表示不自动恢复';
+          firstErrorField ??= input;
+        }
       }
     }
   }
@@ -131,6 +136,7 @@ export function draftToPolicy(draft) {
   if (draft?.overload) sections.overload = normalizeStateStrategies(Object.fromEntries(Object.entries(draft.overload).map(([key, rule]) => [key, {
     ...rule, concurrency: parseIntegerInRange(rule.concurrency, 1) ?? 1,
     cooldownMinutes: parseIntegerInRange(rule.cooldownMinutes, 1, 43200) ?? 60,
+    ...(Object.hasOwn(rule, 'reductionMinutes') ? { reductionMinutes: parseIntegerInRange(rule.reductionMinutes, 0, 43200) ?? 0 } : {}),
   }])));
   return sections;
 }

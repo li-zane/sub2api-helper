@@ -62,10 +62,13 @@ export function OverloadDetection({ job, token, onError }) {
   const skipping = cooldown?.effectiveStrategy?.strategy === "skip";
   const coolingUntil = job.sessionReset?.status === "cooling" ? job.sessionReset.resumeAt : cooldown?.coolingUntil;
   const cooling = Boolean(coolingUntil || ["pausing", "logging_out", "cooling", "refreshing", "resuming"].includes(cooldown?.phase));
+  const pendingRestores = Object.values(cooldown?.concurrencyRestoration?.results || {}).filter(r => r.status === 'pending');
+  const restoreAt = pendingRestores.length ? new Date(Math.min(...pendingRestores.map(r => Date.parse(r.until)))).toISOString() : null;
   const cooldownHint = cooldown?.lastError ? `过载处理异常：${cooldown.lastError}`
     : cooldown?.phase === "logging_out" ? "正在登出设备，完成后开始冷却…"
     : cooldown?.phase === "resuming" ? "正在恢复号池…" : cooldown?.phase === "refreshing" ? "重登授权后恢复…"
     : coolingUntil ? `冷却至 ${displayDateTime(coolingUntil, { hour: "2-digit", minute: "2-digit" })}`
+    : restoreAt ? `临时降低并发，${displayDateTime(restoreAt, { hour: "2-digit", minute: "2-digit" })} 到期恢复`
     : cooldown?.concurrencyAdjustment?.status === "pending" ? "降低并发待完成，将自动重试"
     : cooldown?.concurrencyAdjustment?.status === "completed" ? `已按过载策略降低并发，目标 ${cooldown.concurrencyAdjustment.concurrency}` : "";
   const points = detection?.points || [];

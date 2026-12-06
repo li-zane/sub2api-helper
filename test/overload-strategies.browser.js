@@ -47,6 +47,10 @@ async page => {
     await pane.getByRole('spinbutton', { name: '过载降智长效冷却时长', exact: true }).fill('7');
     await pane.getByRole('combobox', { name: '过载不降智长效处理方式', exact: true }).selectOption('reduce-concurrency');
     await pane.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }).fill('4');
+    const duration = pane.getByRole('spinbutton', { name: '过载不降智长效降并发时长', exact: true });
+    check(await duration.inputValue() === '0', 'legacy duration must default to no automatic restore');
+    await duration.fill('30');
+    await pane.getByRole('spinbutton', { name: '过载降智轮转降并发时长', exact: true }).fill('45');
     await pane.getByRole('switch', { name: /不降智轮转过载处理$/ }).uncheck();
     check(!await pane.getByRole('combobox', { name: '过载不降智轮转处理方式', exact: true }).isEnabled(), 'off group controls remain enabled');
     await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: evidence + '/overload-groups-desktop.png' });
@@ -54,10 +58,12 @@ async page => {
     const p = saves.at(-1).profiles[0].fingerprintPoolPolicies.free;
     check(p.overload.mismatchedLongTerm.cooldownMinutes === 7 && p.overload.matchedLongTerm.concurrency === 4 && !p.overload.matchedRotation.enabled, 'group payload lost values');
     check(p.concurrency.matchedLongTerm === 6, 'overload save changed regular tier cap');
+    check(p.overload.matchedLongTerm.reductionMinutes === 30 && p.overload.mismatchedRotation.reductionMinutes === 45, 'independent durations lost');
   });
   await test('plan-tabs-preserve-drafts-and-save-failure-keeps-edits', async () => {
     const d = await openPool(); await selectFree(d);
     const value = d.getByRole('spinbutton', { name: '过载不降智长效目标并发', exact: true }); await value.fill('5');
+    check(await d.getByRole('spinbutton', { name: '过载不降智长效降并发时长', exact: true }).inputValue() === '30', 'duration readback lost');
     await d.getByRole('tab', { name: /^team|^Team/ }).first().click(); await selectFree(d); check(await value.inputValue() === '5', 'tab switch discarded draft');
     failSave = true; await d.getByRole('button', { name: '保存配置', exact: true }).click(); await d.getByRole('alert').filter({ hasText: 'fixture-overload-save-failed' }).waitFor();
     check(await value.inputValue() === '5', 'failed save discarded draft'); failSave = false; await savePool(d);
@@ -66,6 +72,11 @@ async page => {
   await test('mobile-validation-reopen-and-page-health', async () => {
     await page.setViewportSize({ width: 375, height: 812 }); const d = await openPool(); await selectFree(d);
     const pane = d.locator('.fpp-overload-pane'), input = pane.getByRole('spinbutton', { name: '过载降智长效冷却时长', exact: true });
+    const duration = pane.getByRole('spinbutton', { name: '过载不降智长效降并发时长', exact: true });
+    check(await duration.inputValue() === '30', 'duration not persisted on mobile');
+    const count = saves.length; await duration.fill('-1'); await d.getByRole('button', { name: '保存配置', exact: true }).click();
+    check(saves.length === count && await duration.getAttribute('aria-invalid') === 'true', 'invalid duration submitted or not marked');
+    await duration.fill('30');
     check(await input.inputValue() === '7', 'cooldown did not persist');
     await input.fill('0'); const before = saves.length; await d.getByRole('button', { name: '保存配置', exact: true }).click();
     check(saves.length === before, 'invalid cooldown submitted'); check(await input.getAttribute('aria-invalid') === 'true', 'field error not attached');
@@ -73,7 +84,7 @@ async page => {
     const geometry = await d.evaluate(el => ({ width: el.clientWidth, scroll: el.scrollWidth, overflow: [...el.querySelectorAll('*')].filter(e => e.getBoundingClientRect().right > el.getBoundingClientRect().right + 1).slice(0, 6).map(e => ({ tag: e.tagName, className: String(e.className), width: e.getBoundingClientRect().width, right: e.getBoundingClientRect().right })) }));
     check(geometry.scroll <= geometry.width + 1, 'mobile dialog overflow ' + JSON.stringify(geometry));
     check(await pane.locator('input,select').evaluateAll(nodes => nodes.every(el => el.getBoundingClientRect().right <= innerWidth + 1)), 'mobile inputs overflow');
-    await pane.screenshot({ path: evidence + '/overload-groups-mobile.png' }); await savePool(d);
+    await duration.locator('xpath=ancestor::fieldset[1]').screenshot({ path: evidence + '/overload-groups-mobile.png' }); await savePool(d);
     check(Boolean(await page.title()) && Boolean(await page.locator('tr.job-row').first().innerText()), 'page identity/content missing');
     check(await page.locator('vite-error-overlay').count() === 0 && errors.length === 0, errors.join(';'));
   });

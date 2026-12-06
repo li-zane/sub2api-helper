@@ -621,12 +621,35 @@ export function createConsoleApp(options = {}) {
   });
 
   overloadCooldown.reduceConcurrency = reducePoolConcurrency;
+  const concurrencyOwner = (email, id) => {
+    const entry = modelFingerprint.accounts.get(email.toLowerCase());
+    return JSON.stringify({ override: entry?.concurrencyOverrides?.[id], manual: entry?.concurrencyManualEdits?.[id] });
+  };
+  overloadCooldown.restoreConcurrency = (email, config, id, intent, prepare) => modelFingerprint.manualConcurrency(email, async recordEdit => {
+    const response = await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
+    const account = response?.data || response, current = account?.concurrency;
+    const assertCurrent = () => {
+      if (dispatchPaused() || overloadCooldown.isBlocked(email) || overloadCooldown.isCountBlocked(email)
+        || monitorBackendIdentity(config) !== monitorBackendIdentity(sub2ApiSettingsConfig || sub2ApiMonitorConfig)) throw Error('恢复并发状态已变化，等待重试');
+    };
+    assertCurrent();
+    if (sub2ApiAccountSchedulable(account) !== true || accountRateLimit(account).limited || usageRestricted(normalizeSub2ApiUsage(account))) throw Error('账号暂不可恢复并发，等待重试');
+    if (!Number.isInteger(current) || current < 0 || current > 10000) throw Error('号池账号并发值不可用，等待重试');
+    if (current === intent.previous) return { status: 'restored' };
+    if (current !== intent.value || concurrencyOwner(email, id) !== intent.owner) return { status: 'superseded' };
+    await recordEdit(id);
+    await prepare({ owner: concurrencyOwner(email, id) });
+    assertCurrent();
+    await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ concurrency: intent.previous }) });
+    invalidateSub2ApiAccountStatusCache();
+    return { status: 'restored' };
+  }, { planType: getJobPlanType(findJobByEmail(email)), backend: monitorBackendIdentity(config), value: intent.previous, config });
   overloadCooldown.getFingerprintStatus = email => {
     const job = findJobByEmail(email);
     return modelFingerprint.groupResult(email, getJobPlanType(job) || "unknown")?.status;
   };
 
-  async function reducePoolConcurrency(email, config, id, concurrency, responsePolicy) {
+  async function reducePoolConcurrency(email, config, id, concurrency, responsePolicy, prepare = async () => {}, prior) {
     return modelFingerprint.manualConcurrency(email, async recordEdit => {
       const response = await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
       const account = response?.data || response, previous = account?.concurrency;
@@ -635,14 +658,18 @@ export function createConsoleApp(options = {}) {
       if (responsePolicy && JSON.stringify(overloadCooldown.responseFor(email)) !== JSON.stringify(responsePolicy)) throw Error("降智状态或过载策略已变化，等待重新判断");
       if (sub2ApiAccountSchedulable(account) !== true || accountRateLimit(account).limited || usageRestricted(normalizeSub2ApiUsage(account))) return { skipped: true };
       if (!Number.isInteger(previous) || previous < 0 || previous > 10000) throw Error("号池账号并发值不可用，等待重试");
+      if (prior && (previous !== prior.previous && previous !== prior.value || concurrencyOwner(email, id) !== prior.owner)) return { skipped: true };
       const value = Math.min(previous, concurrency);
       if (value !== previous) {
         await recordEdit(id);
+        await prepare({ previous, value, owner: concurrencyOwner(email, id) });
+        if (dispatchPaused() || overloadCooldown.isBlocked(email) || overloadCooldown.isCountBlocked(email)
+          || monitorBackendIdentity(config) !== monitorBackendIdentity(sub2ApiSettingsConfig || sub2ApiMonitorConfig)) throw Error('账号过载处理已暂停，等待重试');
         if (responsePolicy && JSON.stringify(overloadCooldown.responseFor(email)) !== JSON.stringify(responsePolicy)) throw Error("降智状态或过载策略已变化，等待重新判断");
         await requestSub2Api(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ concurrency: value }) });
         invalidateSub2ApiAccountStatusCache();
       }
-      return { previous, value };
+      return { previous: prior?.previous ?? previous, value };
     }, { planType: getJobPlanType(findJobByEmail(email)), backend: monitorBackendIdentity(config), value: concurrency, config });
   }
 

@@ -92,6 +92,7 @@ export class OverloadCooldown {
       effectiveStrategy: this.responseFor(email),
       strategyOverride: settings.stateConcurrencies || settings.stateStrategies ? null : entry?.strategyOverride || null,
       concurrencyAdjustment: entry?.concurrencyAdjustment ? structuredClone(entry.concurrencyAdjustment) : null,
+      concurrencyRestoration: entry?.concurrencyRestoration ? structuredClone(entry.concurrencyRestoration) : null,
       operation: entry?.operation ? { ...entry.operation,
         status: entry.operation.finishedAt ? entry.operation.status : entry.phase,
         error: entry.operation.finishedAt ? entry.operation.error || null : entry.lastError || null,
@@ -239,13 +240,18 @@ export class OverloadCooldown {
       this.running = null;
       if (this.stopped) return;
       if (this.rerun) { this.trigger(); return; }
-      const pending = [...this.accounts].filter(([email, entry]) => (this.retryBlocked || !this.isBlocked(email)) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry)));
+      const pending = [...this.accounts].filter(([email, entry]) => (this.retryBlocked || !this.isBlocked(email)) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry) || this.restorationPending(entry)));
       if (!pending.length) return;
       // Each account has a durable deadline; one timer wakes the nearest one.
       // Only unfinished/failed mutations retry at the shared statistics cadence.
-      const due = pending.map(([email, entry]) => this.isBlocked(email) || entry.lastError || entry.phase !== "cooling" || !entry.enabled && !entry.restrictionPaused
-        ? this.getMonitoringSettings().intervalMs : Math.max(100, Date.parse(entry.coolingUntil) - this.now()));
-      const delay = this.dispatchPaused() ? 5000 : Math.max(100, Math.min(...due));
+      const due = pending.map(([email, entry]) => {
+        if (this.isBlocked(email) || entry.lastError || this.adjustmentPending(entry)) return this.getMonitoringSettings().intervalMs;
+        const deadlines = [];
+        if (this.restorationPending(entry)) deadlines.push(...Object.values(entry.concurrencyRestoration.results).filter(r => r.status === 'pending').map(r => Date.parse(r.until)));
+        if (entry.resumeAccountIds?.length) deadlines.push(entry.phase !== 'cooling' || !entry.enabled && !entry.restrictionPaused ? this.now() + this.getMonitoringSettings().intervalMs : Date.parse(entry.coolingUntil));
+        return Math.max(100, Math.min(...deadlines) - this.now());
+      });
+      const delay = this.dispatchPaused() ? 5000 : Math.min(2_147_483_647, Math.max(100, Math.min(...due)));
       this.timer = this.setTimer(() => this.trigger(), delay);
       this.timer.unref?.();
     });
@@ -257,7 +263,7 @@ export class OverloadCooldown {
     if (this.dispatchPaused()) return;
     const config = this.getConfig();
     if (this.stopped || !config?.baseUrl || !config?.adminApiKey) return;
-    const active = [...this.accounts].filter(([email, entry]) => !this.isBlocked(email) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry)));
+    const active = [...this.accounts].filter(([email, entry]) => !this.isBlocked(email) && (entry.resumeAccountIds?.length || this.adjustmentPending(entry) || this.restorationPending(entry)));
     if (!active.length) return;
     let mapping;
     try { mapping = await this.listAccounts(config); }
@@ -285,6 +291,10 @@ export class OverloadCooldown {
     if (this.backendIdentity(this.getConfig()) !== backend) return;
     if (this.adjustmentPending(entry)) {
       await this.applyConcurrencyAdjustment(email, config, records);
+      entry = this.accounts.get(email);
+    }
+    if (this.restorationPending(entry)) {
+      await this.restoreConcurrencyAdjustment(email, config, records);
       entry = this.accounts.get(email);
     }
     if (entry.resumeAccountIds?.length) {
@@ -318,7 +328,7 @@ export class OverloadCooldown {
       await this.lock(email, async () => {
         const entry = this.accounts.get(email), settings = this.settingsFor(email), backend = this.backendIdentity(config);
         const { bucketMs } = overloadGrid(settings.windowMinutes), start = Date.parse(point?.start), end = Date.parse(point?.end);
-        if (this.stopped || this.dispatchPaused() || !entry?.enabled || !this.typeAllowed(email) || entry.resumeAccountIds?.length || this.adjustmentPending(entry) || this.isBlocked(email) || this.isCountBlocked(email)
+        if (this.stopped || this.dispatchPaused() || !entry?.enabled || !this.typeAllowed(email) || entry.resumeAccountIds?.length || this.adjustmentPending(entry) || this.restorationPending(entry) || this.isBlocked(email) || this.isCountBlocked(email)
           || backend !== this.backendIdentity(this.getConfig()) || settings.windowMinutes !== windowMinutes
           || !Number.isFinite(sampledAt) || sampledAt > this.now() || start !== Math.floor(this.now() / bucketMs) * bucketMs
           || end - start !== bucketMs || sampledAt < start || sampledAt >= end
@@ -365,6 +375,7 @@ export class OverloadCooldown {
             || backend !== this.backendIdentity(this.getConfig()) || JSON.stringify(this.responseFor(email)) !== JSON.stringify(response)) return;
           await this.update(email, { concurrencyAdjustment: { id: crypto.randomUUID(), backend, windowStart: point.start,
             ...response, startedAt: new Date(this.now()).toISOString(),
+            ...(response.reductionMinutes > 0 ? { restoreAt: new Date(this.now() + response.reductionMinutes * 60_000).toISOString() } : {}),
             finishedAt: null, status: "pending", accountIds: targets, results: {}, triggerReason } });
           await this.applyConcurrencyAdjustment(email, config, mapping.get(email) || []);
           return;
@@ -390,6 +401,7 @@ export class OverloadCooldown {
   }
 
   adjustmentPending(entry) { return entry?.concurrencyAdjustment?.status === "pending"; }
+  restorationPending(entry) { return Object.values(entry?.concurrencyRestoration?.results || {}).some(r => r.status === 'pending'); }
 
   manualConcurrencyOverride(email, ids, action) {
     email = email.toLowerCase();
@@ -398,6 +410,12 @@ export class OverloadCooldown {
       if (adjustment?.status === "pending" && adjustment.backend === this.backendIdentity(this.getConfig())) {
         await this.update(email, { concurrencyAdjustment: { ...adjustment,
           results: { ...adjustment.results, ...Object.fromEntries(ids.map(id => [String(id), { manual: true }])) } } });
+      }
+      const restoration = this.accounts.get(email)?.concurrencyRestoration;
+      if (restoration?.backend === this.backendIdentity(this.getConfig()) && this.restorationPending(this.accounts.get(email))) {
+        const results = { ...restoration.results };
+        for (const id of ids.map(String)) if (results[id]?.status === 'pending') results[id] = { ...results[id], status: 'manual', finishedAt: new Date(this.now()).toISOString() };
+        await this.update(email, { concurrencyRestoration: { ...restoration, results } });
       }
       return action();
     });
@@ -410,7 +428,8 @@ export class OverloadCooldown {
     const response = this.responseFor(email);
     if (!entry.enabled || response.strategy !== "reduce-concurrency" || (adjustment.fingerprintStatus ?? null) !== response.fingerprintStatus
       || (adjustment.stateKey ?? null) !== (response.stateKey ?? null)
-      || adjustment.concurrency !== response.concurrency) {
+      || adjustment.concurrency !== response.concurrency || (adjustment.reductionMinutes ?? 0) !== (response.reductionMinutes ?? 0)
+      || adjustment.restoreAt && Date.parse(adjustment.restoreAt) <= this.now()) {
       await this.update(email, { concurrencyAdjustment: { ...adjustment, status: "canceled", finishedAt: new Date(this.now()).toISOString() }, lastError: null });
       if (entry.enabled) this.onNeedCounts();
       return;
@@ -425,7 +444,17 @@ export class OverloadCooldown {
       if (record?.enabled === true && record.canCount !== false && !this.isManuallyDisabled(email, id, config)) {
         // The integration serializes with manual edits and fingerprint policies.
         if (JSON.stringify(this.responseFor(email)) !== JSON.stringify(response)) return;
-        result = await this.reduceConcurrency(email, config, id, adjustment.concurrency, response);
+        const existing = this.accounts.get(email)?.concurrencyRestoration;
+        // A committed write may have lost its response. Preserve the original
+        // baseline instead of treating the reduced value as a new baseline.
+        const prior = existing?.id === adjustment.id && existing.results[id]?.status === 'pending' ? existing.results[id] : null;
+        result = await this.reduceConcurrency(email, config, id, adjustment.concurrency, response, async intent => {
+          if (!adjustment.restoreAt || intent.value === intent.previous) return;
+          const saved = this.accounts.get(email)?.concurrencyRestoration;
+          const restoration = saved?.id === adjustment.id ? saved : { id: adjustment.id, backend: adjustment.backend, results: {} };
+          await this.update(email, { concurrencyRestoration: { ...restoration,
+            results: { ...restoration.results, [id]: { ...intent, previous: prior?.previous ?? intent.previous, until: adjustment.restoreAt, status: 'pending' } } } });
+        }, prior);
       }
       adjustment = { ...adjustment, results: { ...adjustment.results, [id]: result } };
       await this.update(email, { concurrencyAdjustment: adjustment });
@@ -435,7 +464,7 @@ export class OverloadCooldown {
     this.onNeedCounts();
   }
 
-  async reduceConcurrency(email, config, id, concurrency, expectedResponse) {
+  async reduceConcurrency(email, config, id, concurrency, expectedResponse, prepare = async () => {}, prior) {
     const response = await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
     if (this.stopped || this.dispatchPaused() || this.isBlocked(email) || this.isCountBlocked(email)
       || this.backendIdentity(config) !== this.backendIdentity(this.getConfig())
@@ -443,9 +472,50 @@ export class OverloadCooldown {
     const account = response?.data || response;
     const previous = account?.concurrency;
     if (!Number.isInteger(previous) || previous < 0 || previous > 10000) throw new Error("号池账号并发值不可用，等待重试");
+    if (prior && previous !== prior.previous && previous !== prior.value) return { skipped: true };
     const value = Math.min(previous, concurrency);
-    if (value !== previous) await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ concurrency: value }) });
-    return { previous, value };
+    if (value !== previous) {
+      await prepare({ previous, value });
+      await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ concurrency: value }) });
+    }
+    return { previous: prior?.previous ?? previous, value };
+  }
+
+  async restoreConcurrencyAdjustment(email, config, records) {
+    let entry = this.accounts.get(email), restoration = entry?.concurrencyRestoration;
+    let changed = false;
+    if (!this.restorationPending(entry)) return;
+    if (restoration.backend !== this.backendIdentity(config)) throw new Error('Sub2API 后端已变化，恢复并发等待原后端');
+    for (const [id, intent] of Object.entries(restoration.results)) {
+      if (intent.status !== 'pending' || Date.parse(intent.until) > this.now()) continue;
+      if (this.stopped || this.dispatchPaused() || this.isBlocked(email)) return;
+      if (this.isCountBlocked(email)) throw new Error('账号检查暂停，恢复并发等待重试');
+      if (!records.some(r => String(r.id) === id && r.enabled && r.canCount !== false) || this.isManuallyDisabled(email, id, config)) {
+        throw new Error('号池账号暂不可恢复并发，等待重试');
+      }
+      const result = await this.restoreConcurrency(email, config, id, intent, async patch => {
+        restoration = { ...restoration, results: { ...restoration.results, [id]: { ...intent, ...patch } } };
+        await this.update(email, { concurrencyRestoration: restoration });
+      });
+      restoration = { ...restoration, results: { ...restoration.results, [id]: { ...intent, ...result, finishedAt: new Date(this.now()).toISOString() } } };
+      const finished = !Object.values(restoration.results).some(r => r.status === 'pending');
+      await this.update(email, { concurrencyRestoration: restoration, lastError: null,
+        ...(finished ? { lastResumedAt: new Date(this.now()).toISOString() } : {}) });
+      changed = true;
+    }
+    if (changed) this.onChange();
+  }
+
+  async restoreConcurrency(email, config, id, intent) {
+    const response = await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`);
+    if (this.stopped || this.dispatchPaused() || this.isBlocked(email) || this.isCountBlocked(email)
+      || this.backendIdentity(config) !== this.backendIdentity(this.getConfig())) throw new Error('恢复并发状态已变化，等待重试');
+    const current = (response?.data || response)?.concurrency;
+    if (!Number.isInteger(current) || current < 0 || current > 10000) throw new Error('号池账号并发值不可用，等待重试');
+    if (current === intent.previous) return { status: 'restored' };
+    if (current !== intent.value) return { status: 'superseded' };
+    await this.request(config, `/api/v1/admin/accounts/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify({ concurrency: intent.previous }) });
+    return { status: 'restored' };
   }
 
   async pause(email, config, records) {

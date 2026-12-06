@@ -207,9 +207,12 @@
 .fpp-overload-pane .overload-group-rule > .task-auto-action-option { display: flex; }
 .fpp-overload-pane .overload-group-rule input[type=number], .fpp-overload-pane .overload-group-rule select { width: 100%; min-width: 0; min-height: 40px; }
 .fpp-overload-pane .fpp-inline-error { grid-column: 1 / -1; }
+.fpp-overload-pane .overload-reduction-duration { grid-column: 2 / -1; }
+.fpp-overload-pane .overload-reduction-duration small { color: var(--muted); }
 @media (max-width: 600px) {
   .fpp-overload-pane .overload-group-rule { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
   .fpp-overload-pane .overload-group-rule > .task-auto-action-option { grid-column: 1 / -1; }
+  .fpp-overload-pane .overload-reduction-duration { grid-column: 1 / -1; }
 }
 
 .fpp-residual-banner {

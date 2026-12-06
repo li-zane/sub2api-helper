@@ -12,6 +12,7 @@ export function stateStrategiesFor(settings = {}) {
       strategy: settings.stateConcurrencies ? "reduce-concurrency" : legacy.strategy === "reduce-concurrency" ? "reduce-concurrency" : "cooldown",
       concurrency: settings.stateConcurrencies ? caps[key] : legacy.concurrency ?? 1,
       cooldownMinutes: settings.cooldownMinutes ?? 60,
+      ...(Object.hasOwn(legacy, "reductionMinutes") ? { reductionMinutes: legacy.reductionMinutes } : {}),
     }];
   }));
 }
@@ -25,7 +26,13 @@ export function normalizeStateStrategies(value) {
     const normalized = normalizeOverloadStrategy({ strategy: rule.strategy, ...(Object.hasOwn(rule, "concurrency") ? { concurrency: rule.concurrency } : {}) });
     const raw = rule.cooldownMinutes ?? 60, cooldownMinutes = Number(raw);
     if (!["number", "string"].includes(typeof raw) || !String(raw).trim() || !Number.isInteger(cooldownMinutes) || cooldownMinutes < 1 || cooldownMinutes > 43200) throw new Error(`过载${label}冷却时长必须是 1 到 43200 分钟的整数`);
-    return [key, { enabled: rule.enabled, strategy: normalized.strategy, concurrency: normalized.concurrency, cooldownMinutes }];
+    let duration = {};
+    if (Object.hasOwn(rule, "reductionMinutes")) {
+      const raw = rule.reductionMinutes, reductionMinutes = Number(raw);
+      if (!["number", "string"].includes(typeof raw) || !String(raw).trim() || !Number.isInteger(reductionMinutes) || reductionMinutes < 0 || reductionMinutes > 43200) throw new Error(`过载${label}降并发时长必须是 0 到 43200 分钟的整数`);
+      duration = { reductionMinutes };
+    }
+    return [key, { enabled: rule.enabled, strategy: normalized.strategy, concurrency: normalized.concurrency, cooldownMinutes, ...duration }];
   }));
 }
 
@@ -91,7 +98,8 @@ export function resolveOverloadStrategy(settings, status, validity) {
     const stateKey = prefix && suffix ? prefix + suffix : null;
     if (stateKey) {
       const rule = settings.stateStrategies[stateKey];
-      if (rule) return { strategy: rule.enabled ? rule.strategy : "skip", concurrency: rule.concurrency, cooldownMinutes: rule.cooldownMinutes, fingerprintStatus: status, validity, stateKey };
+      if (rule) return { strategy: rule.enabled ? rule.strategy : "skip", concurrency: rule.concurrency, cooldownMinutes: rule.cooldownMinutes,
+        ...(Object.hasOwn(rule, "reductionMinutes") ? { reductionMinutes: rule.reductionMinutes } : {}), fingerprintStatus: status, validity, stateKey };
     }
     return resolveOverloadStrategy(Object.fromEntries(Object.entries(settings).filter(([key]) => !["stateStrategies", "stateConcurrencies", "stateEnabled"].includes(key))), status, validity);
   }
