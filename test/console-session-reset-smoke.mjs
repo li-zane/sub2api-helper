@@ -443,7 +443,18 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       assert.equal(web.mode, scenario === "local-oauth" ? "local" : "sub2api"); assert.equal(web.oauthProxyId, direct || scenario === "local-oauth" ? "" : "3");
       await fs.writeFile(gate, "continue");
       if (["oauth-failure", "oauth-retry"].includes(scenario)) {
-        await wait(async () => (await job()).sessionReset?.status === "failed", "OAuth failure state"); assert.equal(updates, 0); assert.equal(row.credentials.access_token, "old");
+        // A public failure can precede durable reset/pool metadata writes.
+        // Restart only once the failed attempt has fully released its actions.
+        await wait(async () => {
+          const current = await job();
+          const saved = JSON.parse(await fs.readFile(path.join(temp, 'account-session-resets.json'), 'utf8')).accounts[email];
+          const metadata = JSON.parse(await fs.readFile(path.join(dir, 'job-meta.json'), 'utf8'));
+          return current.sessionReset?.status === 'failed' && saved?.status === 'failed'
+            && current.canResetSessions && metadata.status === 'failed'
+            && metadata.pool_refresh_action === current.poolRefreshAction
+            && metadata.pool_refresh_error === current.poolRefreshError;
+        }, "OAuth failure not durably recorded");
+        assert.equal(updates, 0); assert.equal(row.credentials.access_token, "old");
         assert.equal(row.schedulable, false); assert.equal((await job()).sessionReset.poolPaused, true);
         if (scenario === "oauth-failure") {
           const failed = await job();
@@ -508,6 +519,7 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
           await fs.writeFile(gate+".retry", "retry");
           await fs.unlink(gate);
           await start();
+          await wait(async () => (await job()).canResetSessions, 'restored OAuth failure did not become retryable');
           const retried = await api(`/api/jobs/${id}/session-reset`, {}); assert.equal(retried.status, 202, JSON.stringify({response:retried.data,job:await job()}));
           await wait(async () => (await fs.readFile(trace, "utf8")).match(/"phase":"oauth"/g)?.length === 2, "OAuth retry never started");
           assert.equal(logouts, 1, "retry repeated the already confirmed logout");
