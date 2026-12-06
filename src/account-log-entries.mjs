@@ -18,12 +18,21 @@ const labels = {
 const root = job => path.dirname(job.outputPath);
 const indexFile = (job, id) => path.join(root(job), "operation-logs", `${id}.json`);
 const terminal = status => ["completed", "failed", "mfa_failed", "banned", "canceled", "reauth_required", "resume_available"].includes(status);
+const renameWait = new Int32Array(new SharedArrayBuffer(4));
 function save(job, entry) {
   const file = indexFile(job, entry.id);
   sync.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
-  sync.writeFileSync(temporary, JSON.stringify(entry), { mode: 0o600 });
-  sync.renameSync(temporary, file);
+  try {
+    sync.writeFileSync(temporary, JSON.stringify(entry), { mode: 0o600 });
+    for (let attempt = 0; ; attempt++) {
+      try { sync.renameSync(temporary, file); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || attempt >= 5 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+        Atomics.wait(renameWait, 0, 0, 25 * 2 ** attempt);
+      }
+    }
+  } finally { sync.rmSync(temporary, { force: true }); }
 }
 export function beginAccountLogOperation(job, type, at = new Date().toISOString()) {
   hydrateAccountLog(job);

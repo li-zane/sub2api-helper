@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import sync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { generateAccountPassword } from "../src/account-password.mjs";
@@ -75,6 +76,23 @@ try {
   assert.equal(recovered.entries.find(e => e.id === resumed.id).status, "running");
   assert.equal((await readAccountLogEntries(job, { entryId: interrupted.id })).content, "BEFORE_RESTART\n");
   finishAccountLogOperation(job, resumed, "completed");
+  if (process.platform === 'win32') {
+    const rename = sync.renameSync;
+    let attempts = 0;
+    try {
+      sync.renameSync = (...args) => { if (++attempts < 3) throw Object.assign(new Error('fixture sharing violation'), { code: 'EPERM' }); return rename(...args); };
+      const entry = beginAccountLogOperation(job, 'web_login');
+      assert.equal(attempts, 3);
+      sync.renameSync = rename;
+      finishAccountLogOperation(job, entry, 'completed');
+      attempts = 0;
+      sync.renameSync = () => { attempts++; throw Object.assign(new Error('fixture persistent sharing violation'), { code: 'EBUSY' }); };
+      assert.throws(() => beginAccountLogOperation(job, 'web_login'), { code: 'EBUSY' });
+      assert.equal(attempts, 6, 'Windows file retries must be bounded');
+    } finally { sync.renameSync = rename; }
+    assert(!(await fs.readdir(path.join(root, 'operation-logs'))).some(name => name.endsWith('.tmp')));
+    console.log('ACCOUNT_LOG_WINDOWS_RETRY_PASS transient rename recovered; persistent sharing violation bounded; temp files cleaned');
+  }
   console.log("ACCOUNT_RECORDS_PASS 12-character CSPRNG passwords; isolated task byte ranges and legacy logs; lazy detail/authenticated IDs; all password/TOTP history retained; superseded session snapshots removed; one current Web/OAuth version");
 } finally {
   assert(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep)); await fs.rm(root, { recursive: true, force: true });
