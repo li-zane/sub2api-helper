@@ -1224,6 +1224,7 @@ async function setupChatgptTotp(
     await confirmTotpDisable({
       disable: () => disableChatgptTotp(client, chatgptBase, mfaContext, currentFactorId),
       readInfo: () => getChatgptMfaInfo(client, infoUrl, mfaContext),
+      onRetry: ({ attempt, total, delayMs }) => console.log(`[2fa] Waiting for MFA disable confirmation (check ${attempt}/${total}; retry in ${delayMs}ms).`),
       persist: async patch => {
         rotationState = { ...rotationState, ...patch };
         await writePrivateJson(resultPath, rotationState);
@@ -1372,7 +1373,7 @@ async function disableChatgptTotp(client, chatgptBase, context, factorId) {
   assertOk(result, "POST /backend-api/accounts/mfa/user/disable_in_house");
   let data;
   try { data = JSON.parse(result.text); } catch {}
-  return { acknowledged: result.res.status === 204 || data?.success === true };
+  return { acknowledged: result.res.status === 204 || data?.success === true, rejected: data?.success === false };
 }
 
 function chatgptMfaHeaders({ chatgptBase, accessToken, deviceId }, targetPath) {

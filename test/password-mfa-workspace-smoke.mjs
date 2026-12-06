@@ -363,6 +363,20 @@ try {
     }
   }
   console.log("TOTP_DISABLE_HTTP_PASS 200-empty response followed by confirmed disabled state continues enrollment; interrupted disabling marker resumes without second disable; unknown confirmation never enrolls");
+  for (const email of ['replace-totp-delayed-status@example.com', 'replace-totp-lost-disable-response@example.com']) {
+    const file = path.join(tempRoot, email + '.json');
+    const result = await runNode([path.join(projectRoot, 'src/protocol-login.mjs'), '--email', email, '--replace-totp', '--totp-result', file,
+      '--chatgpt-base', baseUrl, '--auth-base', baseUrl], { CHATGPT_LOGIN_PASSWORD: 'local-test-password', CHATGPT_TOTP_SECRET: 'GEZDGNBVGY3TQOJQ' });
+    assert.equal(result.code, 0, processFailure(result));
+    const record = JSON.parse(await fs.readFile(file, 'utf8'));
+    assert.equal(record.activation_succeeded, true);
+    const state = await fetch(`${baseUrl}/__test/state`).then(r => r.json());
+    assert.equal(state.replacementRequestLog.filter(e => e.operation === 'disable').length, 1, 'disable must not be retried');
+    assert.deepEqual(state.replacementRequestLog.map(e => e.operation), ['mfa_info', 'disable', 'mfa_info', 'mfa_info', 'mfa_info', 'enroll', 'activate', 'mfa_info']);
+    assert.match(result.output, /Waiting for MFA disable confirmation/);
+    assert.doesNotMatch(result.output, /MZXW6YTBON2GK3TB/);
+  }
+  console.log('TOTP_DISABLE_RECHECK_HTTP_PASS stale enabled state and transient read failure recover; lost disable response reconciles; exactly one disable per rotation; enrollment follows disabled proof; secrets absent from logs');
   console.log("TOTP_HISTORY_PROTOCOL_PASS durable old/new candidate; business-200 rejection; enabled-factor confirmation rejection; no false disabled/activation claims");
   console.log("REVOKED_WEB_LOGIN_PASS cached-200/workspace-401 -> real sign-in; Web-only; checkpoint; bounded retry; 403/503 stop; identity/OAuth preserved");
   console.log("WORKSPACE_TOKEN_LOGIN_PASS explicit-402 and mismatched-token -> real sign-in; personal fallback; actual token verified; bounded failure; generic-402 no reauth");

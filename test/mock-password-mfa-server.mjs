@@ -24,6 +24,7 @@ let passwordVerifySentinelCount = 0;
 let replacementTotpEnabled = true;
 let replacementCurrentFactorId = replacementOldFactorId;
 let replacementRequestLog = [];
+let replacementPendingReads = 0;
 let replacementSessionEmail = "";
 let replacementEnrollFailureSent = false;
 let workspaceHttpStatus = 200;
@@ -102,6 +103,7 @@ const server = http.createServer(async (req, res) => {
       replacementTotpEnabled = selectedEmail !== "replace-totp-resume-disabling@example.com";
       replacementCurrentFactorId = replacementOldFactorId;
       replacementRequestLog = [];
+      replacementPendingReads = 0;
       replacementSessionEmail = selectedEmail;
       replacementEnrollFailureSent = false;
     }
@@ -144,6 +146,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/backend-api/accounts/mfa_info") {
     if (isReplacementEmail()) {
       recordReplacementRequest(req, "mfa_info");
+      if (replacementPendingReads > 0) {
+        const step = replacementPendingReads--;
+        if (step === 2) return sendJson(res, 503, { error: { message: "temporary MFA status failure" } });
+        if (step === 1) replacementTotpEnabled = false;
+      }
       if (selectedEmail === "replace-totp-unknown-after-disable@example.com" && !replacementTotpEnabled) return sendJson(res, 200, {});
       return sendJson(res, 200, replacementMfaInfo());
     }
@@ -208,6 +215,11 @@ const server = http.createServer(async (req, res) => {
       }
       if (selectedEmail === "replace-totp-business-rejected@example.com") return sendJson(res, 200, { success: false });
       if (selectedEmail === "replace-totp-unconfirmed@example.com") return sendJson(res, 200, { success: true });
+      if (["replace-totp-delayed-status@example.com", "replace-totp-lost-disable-response@example.com"].includes(selectedEmail)) {
+        replacementPendingReads = 3;
+        if (selectedEmail.includes("lost-disable")) return req.socket.destroy();
+        return sendJson(res, 200, {});
+      }
       replacementTotpEnabled = false;
       if (["replace-totp-200-no-success@example.com", "replace-totp-unknown-after-disable@example.com"].includes(selectedEmail)) return sendJson(res, 200, {});
       res.writeHead(204);
