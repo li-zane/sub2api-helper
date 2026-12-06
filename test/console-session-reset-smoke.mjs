@@ -232,9 +232,20 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       if (scenario === 'degradation-manual-disable') assert.equal((await api(`/api/sub2api/accounts/${id}/schedulable`, { enabled: false })).status, 200);
       await fs.writeFile(gate, 'continue');
       if (scenario === 'degradation-retry') {
-        await wait(async () => (await job()).sessionReset?.status === 'failed', 'degradation OAuth failure not recorded');
+        // Windows kills the server immediately: its public failure can precede
+        // the durable reset and enclosing pool-sync metadata writes.
+        await wait(async () => {
+          const current = await job();
+          const saved = JSON.parse(await fs.readFile(path.join(temp, 'account-session-resets.json'), 'utf8')).accounts[email];
+          const metadata = JSON.parse(await fs.readFile(path.join(dir, 'job-meta.json'), 'utf8'));
+          return current.sessionReset?.status === 'failed' && saved?.status === 'failed'
+            && current.canResetSessions && metadata.status === 'failed'
+            && metadata.pool_refresh_action === current.poolRefreshAction
+            && metadata.pool_refresh_error === current.poolRefreshError;
+        }, 'degradation OAuth failure not durably recorded');
         assert.equal(row.schedulable, false); assert.equal(updates, 0);
         await stop(); await fs.writeFile(gate + '.retry', 'retry'); await fs.unlink(gate); await start();
+        await wait(async () => (await job()).canResetSessions, 'restored failed reset did not become retryable');
         assert.equal((await api(`/api/jobs/${id}/session-reset`, {})).status, 202);
         await wait(async () => (await fs.readFile(trace, 'utf8')).match(/"phase":"oauth"/g)?.length === 2, 'manual retry never reached OAuth');
         assert.equal(logouts, 1, 'confirmed logout repeated on manual retry');
