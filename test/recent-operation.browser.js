@@ -3,6 +3,7 @@ async (page) => {
   const results = [], errors = [];
   const check = (value, message) => { if (!value) throw Error(message); };
   page.on("pageerror", error => errors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   const run = async (name, fn) => { try { await fn(); results.push({ name, passed: true }); } catch (error) { results.push({ name, passed: false, error: error.message }); } };
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.waitForFunction(() => document.querySelectorAll("tr.job-row").length === 20);
@@ -15,16 +16,24 @@ async (page) => {
     check(await page.locator("tr.job-row").first().locator(":scope > td").count() === 12, "row retains a removed column");
   });
   if (!results[0].passed) return { passed: 0, total: 1, results };
+  await run('recent-operation-page-and-runtime-health', async () => {
+    check(new URL(page.url()).hostname === '127.0.0.1', 'unexpected test page');
+    check(Boolean(await page.title()), 'test page has no title');
+    check(await page.locator('vite-error-overlay').count() === 0, 'framework error overlay is visible');
+  });
   const pattern = /\/api\/jobs(?:\?|$)/;
   let mode = "phone";
   const cooldownOperation = { id: "cooldown-fixture", startedAt: "2026-11-16T03:13:00Z", until: "2026-11-16T09:13:00Z",
     cooldownMinutes: 360, status: "cooling", windowMinutes: 15, windowCount: 4, threshold: 4,
     historyCount: 7, historyMinutes: 90, historyThreshold: 12, triggerReason: "current", finishedAt: null };
+  const adjustment = { id: 'reduction-fixture', startedAt: '2026-11-16T03:13:00Z', status: 'completed',
+    concurrency: 2, reductionMinutes: 5, restoreAt: '2026-11-16T03:18:00Z', results: { '1': { previous: 10, value: 2 } } };
+  const recoveryAt = '2026-11-16T03:18:01Z';
   const raw = JSON.stringify({ error: { code: "phone_verification_required", message: "完整反馈：" + "详细响应内容。".repeat(50), trace: "fixture-trace-code" } });
   await page.route(pattern, async route => {
     const response = await route.fetch(), data = await response.json();
     data.jobs = data.jobs.map(job => job.email === "review-1@example.test" ? {
-      ...job, status: mode.startsWith("cooldown") ? "completed" : mode === "phone" ? "phone" : "failed", prompt: "请输入需要绑定的手机号",
+      ...job, status: /^(cooldown|reduction)/.test(mode) ? "completed" : mode === "phone" ? "phone" : "failed", prompt: "请输入需要绑定的手机号",
       createdAt: "2026-11-01T01:02:03Z", lastOperationAt: "2026-11-05T04:05:06Z", lastOperationType: "reauthorize",
       webSessionStatus: "valid", webLoginError: "unrelated old Web failure", lastError: mode === "phone" ? null : raw,
       ...(mode.startsWith("pool-") ? {
@@ -35,6 +44,13 @@ async (page) => {
       } : {}),
       ...(mode.startsWith("cooldown") ? { overloadAutoCooldown: { ...job.overloadAutoCooldown, operation: {
         ...cooldownOperation, ...(mode === "cooldown-completed" ? { status: "completed", finishedAt: "2026-11-16T09:14:00Z", resumedAt: "2026-11-16T09:14:00Z", completionReason: "automatic" } : {}) } } } : {}),
+      ...(mode.startsWith('reduction') ? { overloadAutoCooldown: { ...job.overloadAutoCooldown, operation: null, lastError: null,
+        concurrencyAdjustment: { ...adjustment, ...(mode === 'reduction-permanent' ? { reductionMinutes: 0, restoreAt: undefined } : {}) },
+        concurrencyRestoration: mode === 'reduction-permanent' ? null : { id: adjustment.id, results: {
+          '1': { previous: 10, value: 2, until: adjustment.restoreAt,
+            status: mode === 'reduction-recovered' ? 'restored' : mode === 'reduction-manual' ? 'manual' : 'pending',
+            ...(mode === 'reduction-recovered' || mode === 'reduction-manual' ? { finishedAt: recoveryAt } : {}) } } },
+      } } : {}),
     } : job);
     await route.fulfill({ json: data });
   });
@@ -135,6 +151,44 @@ async (page) => {
     const text = await modal.locator("pre").innerText(); check(text.includes("实际恢复时间") && text.includes("11:13:00") && text.includes("17:13:00"), "recovery lost original cooling interval");
     await page.keyboard.press("Escape");
     await row().locator(".recent-operation-cell").screenshot({ path: evidence + "/cooldown-recovered.png" });
+  });
+  await run('reduction-duration-and-deadline-visible', async () => {
+    mode = 'reduction'; await page.reload();
+    const trigger = row().getByRole('button', { name: '查看过载降并发反馈详情', exact: true }); await trigger.waitFor();
+    check(await trigger.evaluate(el => el.classList.contains('pending')), 'timed reduction badge must stay pending');
+    const progress = row().getByRole('status', { name: '过载降并发进度', exact: true });
+    check((await progress.innerText()).includes('降并发中 · 5 分钟'), 'reduction duration is missing');
+    check(await progress.locator('time').getAttribute('datetime') === adjustment.restoreAt, 'reduction deadline is missing');
+    check((await progress.innerText()).includes('预计恢复') && (await progress.innerText()).includes('11:18:00'), 'recovery deadline ignored display timezone');
+    await trigger.click();
+    const dialog = page.getByRole('dialog', { name: '最近操作反馈', exact: true });
+    check((await dialog.locator('pre').innerText()).includes('10 → 2'), 'original concurrency change is missing');
+    await page.keyboard.press('Escape');
+    await row().locator('.recent-operation-cell').screenshot({ path: evidence + '/reduction-active.png' });
+    await page.setViewportSize({ width: 375, height: 812 }); await progress.scrollIntoViewIfNeeded();
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'mobile reduction document overflow');
+    await row().locator('.recent-operation-cell').screenshot({ path: evidence + '/reduction-mobile.png' });
+    await page.setViewportSize({ width: 1440, height: 1000 });
+  });
+  await run('reduction-restored-time-survives-refresh', async () => {
+    mode = 'reduction-recovered';
+    await row().getByText('已恢复 · 5 分钟', { exact: true }).waitFor({ timeout: 15000 });
+    await page.reload();
+    const progress = row().getByRole('status', { name: '过载降并发进度', exact: true }); await progress.waitFor();
+    check((await progress.innerText()).includes('已恢复 · 5 分钟'), 'restored reduction status is missing');
+    check((await progress.innerText()).includes('恢复于') && await progress.locator('time').getAttribute('datetime') === recoveryAt, 'actual recovery time is missing');
+    check((await row().locator('.recent-operation-time').innerText()).includes('11:18:01'), 'recent operation timestamp did not update after recovery');
+    await row().locator('.recent-operation-cell').screenshot({ path: evidence + '/reduction-recovered.png' });
+  });
+  await run('reduction-untimed-and-manual-states-are-explicit', async () => {
+    for (const [testMode, expected] of [['reduction-permanent', '不自动恢复'], ['reduction-manual', '保留新并发']]) {
+      mode = testMode; await page.reload();
+      const progress = row().getByRole('status', { name: '过载降并发进度', exact: true }); await progress.waitFor();
+      check((await progress.innerText()).includes(expected), 'reduction terminal state is misleading: ' + testMode);
+      if (testMode === 'reduction-permanent') check(await progress.locator('time').count() === 0, 'untimed reduction promises automatic recovery');
+      else check((await progress.innerText()).includes('结束于'), 'manual adjustment falsely shows automatic recovery');
+    }
+    mode = 'cooldown-completed'; await page.reload();
   });
   await run("recent-operation-mobile-and-empty-state", async () => {
     await page.setViewportSize({ width: 375, height: 812 });

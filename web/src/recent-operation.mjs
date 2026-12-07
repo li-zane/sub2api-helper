@@ -74,12 +74,22 @@ export function recentOperation(job, statusLabels = {}) {
     const error = job.overloadAutoCooldown.lastError;
     const restoration = job.overloadAutoCooldown.concurrencyRestoration;
     const timed = restoration?.id === adjustment.id;
-    const restoring = timed && Object.values(restoration.results).some(r => r.status === 'pending');
-    const restored = timed && !restoring && Object.values(restoration.results).some(r => r.status === 'restored');
-    const result = error ? "等待重试" : restoring ? "等待到期恢复" : restored ? "已恢复" : adjustment.status === "completed" ? "已完成" : adjustment.status === "canceled" ? "已取消" : "处理中";
-    return { type: "overload_concurrency", label: "过载降并发", result, tone: error ? "error" : adjustment.status === "completed" ? "success" : "pending", at: adjustment.startedAt,
+    const results = timed ? Object.values(restoration.results) : [];
+    const pending = results.filter(r => r.status === 'pending');
+    const restoring = pending.length > 0;
+    const restored = !restoring && results.some(r => r.status === 'restored');
+    const preserved = !restoring && results.some(r => ['manual', 'superseded'].includes(r.status));
+    const result = error ? "等待重试" : restoring ? "降并发中" : preserved ? restored ? "部分恢复" : "保留新并发" : restored ? "已恢复" : adjustment.status === "completed" ? "已完成" : adjustment.status === "canceled" ? "已取消" : "处理中";
+    const finishedAt = results.map(r => r.finishedAt).filter(value => Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+    const until = pending.map(r => r.until).filter(value => Number.isFinite(Date.parse(value))).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+    const duration = adjustment.restoreAt ? `${adjustment.reductionMinutes} 分钟` : "不自动恢复";
+    const time = restoring ? until || adjustment.restoreAt : restored || preserved ? finishedAt : adjustment.status === 'pending' ? adjustment.restoreAt : null;
+    const timeLabel = restoring || adjustment.status === 'pending' ? "预计恢复" : preserved ? "结束于" : "恢复于";
+    return { type: "overload_concurrency", label: "过载降并发", result, tone: error ? "error" : restoring ? "pending" : adjustment.status === "completed" ? "success" : "pending", at: !restoring && (restored || preserved) ? finishedAt || adjustment.startedAt : adjustment.startedAt,
+      cooldown: { duration: adjustment.restoreAt && !results.length && adjustment.status === 'completed' ? "无需恢复" : duration, timeLabel, time },
       text: [`操作类型\noverload_concurrency`, `结果\n${result}`, `目标并发\n${adjustment.concurrency}`,
-        ...(adjustment.restoreAt ? [`降并发时长\n${adjustment.reductionMinutes} 分钟`, `计划恢复时间\n${displayDateTime(adjustment.restoreAt)}`] : []),
+        ...(adjustment.restoreAt ? [`降并发时长\n${adjustment.reductionMinutes} 分钟`, `计划恢复时间\n${displayDateTime(adjustment.restoreAt)}`] : [`自动恢复\n不自动恢复（未设置降并发时长）`]),
+        ...(!restoring && finishedAt ? [`${preserved ? '恢复处理结束时间' : '实际恢复时间'}\n${displayDateTime(finishedAt)}`] : []),
         ...(timed ? Object.entries(restoration.results).map(([id, r]) => `号池账号 ${id} 恢复\n${{ pending: '等待到期恢复', restored: '已恢复原并发', manual: '保留手动修改', superseded: '保留其他策略修改' }[r.status] || r.status}`) : []),
         ...(adjustment.fingerprintStatus ? [`触发时降智状态\n${{ match: "未降智", mismatch: "已降智", unknown: "无有效检测结论" }[adjustment.fingerprintStatus] || adjustment.fingerprintStatus}`] : []),
         ...(adjustment.validity ? [`触发时账号时效\n${adjustment.validity}`] : []),

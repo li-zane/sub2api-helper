@@ -4042,7 +4042,7 @@ function JobRow({ job, token, onOpenChat, pricingAvailable, onOpenCost, poolPric
                 {poolFeedback.label}
               </button>
             )}
-            {operation.cooldown && <div className="recent-operation-cooldown" role="status" aria-label="过载冷却进度">
+            {operation.cooldown && <div className="recent-operation-cooldown" role="status" aria-label={`${operation.label}进度`}>
               <span>{operation.result} · {operation.cooldown.duration}</span>
               {operation.cooldown.time && <span>{operation.cooldown.timeLabel} <time dateTime={operation.cooldown.time} title={displayDateTime(operation.cooldown.time)}>{compactDateTime(operation.cooldown.time)}</time></span>}
             </div>}

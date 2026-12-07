@@ -70,5 +70,41 @@ assert.equal(op.label, "过载冷却"); assert.equal(op.result, "恢复待重试
 assert.equal(recentOperation({ ...coolingJob, overloadAutoCooldown: { operation: { ...cooldown, status: "resuming" } } }, labels).result, "恢复中");
 assert.equal(recentOperation({ ...coolingJob, overloadAutoCooldown: { operation: { ...completed, status: "manual_paused" } } }, labels).result, "保持暂停");
 assert.equal(recentOperation({ ...coolingJob, overloadAutoCooldown: { operation: { ...completed, status: "blocked" } } }, labels).result, "封禁停用");
+
+const adjustment = { id: 'reduction-fixture', startedAt: '2026-11-16T03:13:00Z', status: 'completed',
+  concurrency: 2, reductionMinutes: 5, restoreAt: '2026-11-16T03:18:00Z', results: { '1': { previous: 10, value: 2 } } };
+const intent = { previous: 10, value: 2, until: adjustment.restoreAt, status: 'pending' };
+const reductionJob = { ...base, overloadAutoCooldown: { concurrencyAdjustment: adjustment,
+  concurrencyRestoration: { id: adjustment.id, results: { '1': intent } } } };
+op = recentOperation(reductionJob, labels);
+assert.equal(op.result, '降并发中'); assert.equal(op.tone, 'pending');
+assert.deepEqual(op.cooldown, { duration: '5 分钟', timeLabel: '预计恢复', time: adjustment.restoreAt });
+const recoveryAt = '2026-11-16T03:18:01Z';
+const reductionWithResults = results => ({ ...reductionJob, overloadAutoCooldown: { ...reductionJob.overloadAutoCooldown,
+  concurrencyRestoration: { id: adjustment.id, results } } });
+op = recentOperation(reductionWithResults({ '1': { ...intent, status: 'restored', finishedAt: recoveryAt } }), labels);
+assert.equal(op.result, '已恢复'); assert.equal(op.tone, 'success'); assert.equal(op.at, recoveryAt);
+assert.deepEqual(op.cooldown, { duration: '5 分钟', timeLabel: '恢复于', time: recoveryAt });
+assert(op.text.includes('实际恢复时间\n2026/11/16 11:18:01'));
+op = recentOperation(reductionWithResults({ '1': { ...intent, status: 'manual', finishedAt: recoveryAt } }), labels);
+assert.equal(op.result, '保留新并发'); assert.equal(op.cooldown.timeLabel, '结束于');
+op = recentOperation(reductionWithResults({ '1': { ...intent, status: 'restored', finishedAt: recoveryAt }, '2': intent }), labels);
+assert.equal(op.result, '降并发中'); assert.equal(op.cooldown.time, intent.until);
+op = recentOperation(reductionWithResults({ '1': { ...intent, status: 'restored', finishedAt: recoveryAt }, '2': { ...intent, status: 'superseded', finishedAt: recoveryAt } }), labels);
+assert.equal(op.result, '部分恢复'); assert.equal(op.cooldown.timeLabel, '结束于');
+for (const reductionMinutes of [undefined, 0]) {
+  const untimed = { ...reductionJob, overloadAutoCooldown: { concurrencyAdjustment: { ...adjustment, reductionMinutes, restoreAt: undefined } } };
+  op = recentOperation(untimed, labels);
+  assert.equal(op.result, '已完成'); assert.equal(op.cooldown.duration, '不自动恢复'); assert.equal(op.cooldown.time, null);
+}
+op = recentOperation({ ...reductionJob, overloadAutoCooldown: { concurrencyAdjustment: adjustment } }, labels);
+assert.equal(op.cooldown.duration, '无需恢复'); assert.equal(op.cooldown.time, null);
+op = recentOperation({ ...reductionJob, overloadAutoCooldown: { ...reductionJob.overloadAutoCooldown, lastError: 'fixture retry' } }, labels);
+assert.equal(op.result, '等待重试'); assert.equal(op.tone, 'error'); assert.equal(op.cooldown.time, intent.until);
+setDisplayTimeZone('UTC');
+assert(recentOperation(reductionJob).text.includes('03:18:00'));
+setDisplayTimeZone('Asia/Shanghai');
+assert.equal(recentOperation({ ...reductionJob, lastOperationAt: '2026-11-16T04:00:00Z', lastOperationType: 'credential_update' }, labels).type, 'credential_update');
+console.log('OVERLOAD_REDUCTION_UI_PASS duration/deadline; pending tone; actual recovery time; manual/partial preservation; legacy/zero duration; no-op reduction; retry; timezone; newer-operation precedence');
 console.log("RECENT_OPERATION_PASS scoped Web/auth/security/update results; original response codes and JSON; stale-feedback isolation; diagnostics preserved");
 console.log("COOLDOWN_OPERATION_UI_PASS cooling/duration/deadline; completed/resume time; original thresholds; display timezone; unrelated newer operation; linked reauthorization; failure and manual/ban outcomes");

@@ -27,13 +27,14 @@ assert.equal(Object.hasOwn(normalizeStateStrategies(original).matchedLongTerm, '
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'overload-duration-'));
 let now = Date.parse('2026-12-06T04:19:00Z'), backend = 'a', blocked = false, fail = null, failAfterWrite = false;
 const rows = new Map(), writes = [], timers = [];
+let timerCallback;
 for (let i = 1; i <= 8; i++) rows.set(String(i), { id: String(i), email: `duration-${i}@example.test`, concurrency: i === 8 ? 1 : 10, enabled: true });
 const settings = { windowMinutes: 15, threshold: 3, cooldownMinutes: 30, strategy: 'cooldown', stateStrategies: groups };
 const options = { filePath: path.join(root, 'state.json'), now: () => now,
   getConfig: () => ({ baseUrl: backend, adminApiKey: 'fixture' }), backendIdentity: c => c.baseUrl,
   getSettings: () => settings, getValidity: () => '长效', isCountBlocked: () => blocked,
   getMonitoringSettings: () => ({ intervalMs: 60000, concurrency: 1 }),
-  setTimer: (_callback, delay) => { timers.push(delay); return { unref() {} }; }, clearTimer() {},
+  setTimer: (callback, delay) => { timerCallback = callback; timers.push(delay); return { unref() {} }; }, clearTimer() {},
   listAccounts: async () => {
     const mapping = new Map();
     for (const row of rows.values()) mapping.set(row.email, [...(mapping.get(row.email) || []), { ...row }]);
@@ -118,5 +119,16 @@ try {
   await service.stop(); await attach(); fail = null; await refresh();
   assert.equal(rows.get('10').concurrency, 7, 'each pool row restores its own baseline');
   assert.equal(writes.filter(w => w.id === '9' && w.value === 10).length, 1, 'partial restore must not repeat completed rows');
+
+  // The scheduled callback restores at the deadline without another count sample.
+  rows.set('11', { id: '11', email: 'timer@example.test', concurrency: 10, enabled: true });
+  await service.setEnabled('timer@example.test', true); await observe('11'); await refresh();
+  const exactDeadline = Date.parse(service.snapshot('timer@example.test').concurrencyRestoration.results['11'].until);
+  now = exactDeadline - 1; await refresh();
+  assert.equal(rows.get('11').concurrency, 2, 'must retain reduced concurrency before the deadline');
+  now = exactDeadline; timerCallback(); await service.running;
+  assert.equal(rows.get('11').concurrency, 10, 'timer callback must restore at the exact deadline without polling counts');
+  assert.equal(service.snapshot('timer@example.test').concurrencyRestoration.results['11'].status, 'restored');
+  console.log('OVERLOAD_DEADLINE_TIMER_PASS before-deadline=2; exact-deadline=10; status=restored; no new overload sample');
   console.log('OVERLOAD_DURATION_PASS validation/legacy; durable baseline/deadline; nearest timer; no extension; restart; restore retry/lost response; lower retry/lost response; manual/external precedence; backend isolation; blocked cadence; disable retains deadline; lower-only; old-bin guard; feedback');
 } finally { await service?.stop(); await fs.rm(root, { recursive: true, force: true }); }
