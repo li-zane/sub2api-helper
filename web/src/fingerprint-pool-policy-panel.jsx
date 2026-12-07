@@ -11,7 +11,7 @@ import {
 } from "./fingerprint-pool-policy.mjs";
 import "./fingerprint-pool-policy.css";
 import { FingerprintOverloadFields } from "./fingerprint-overload-fields.jsx";
-import { stateStrategiesFor } from "../../shared/overload-strategy.mjs";
+import { defaultOverloadSettings, stateStrategiesFor } from "../../shared/overload-strategy.mjs";
 
 function getTabStatusSummary({ draft, residual, hasError }) {
   if (residual) return "残留策略，仅查看或移除";
@@ -394,7 +394,7 @@ export function FingerprintPoolPolicyPanel({
         ))}
         <fieldset className="fpp-pane fpp-overload-pane">
           <legend>过载处理策略</legend>
-          <FingerprintOverloadFields value={activeDraft.overload || stateStrategiesFor(overloadDefaults)} errors={activeErrors} planLabel={activeLabel}
+          <FingerprintOverloadFields value={activeDraft.overload || stateStrategiesFor(defaultOverloadSettings(overloadDefaults))} errors={activeErrors} planLabel={activeLabel}
             disabled={disabled || isResidual} onInputRef={setActiveInputRef}
             onChange={(overload, badInputs) => onChangeDraft?.(activeTab.key, { ...activeDraft, overload, __badInputs: { ...activeDraft.__badInputs, ...badInputs } })} />
         </fieldset>

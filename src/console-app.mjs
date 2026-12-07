@@ -16,7 +16,7 @@ import { createStaticFrontend } from "./static-frontend.mjs";
 import { createCredentialStore } from "./credential-store.mjs";
 import { createCliUaSettings } from "./codex-cli-ua.mjs";
 import { createCliRuntimeUpdates } from "./codex-cli-update.mjs";
-import { normalizeStateStrategies, stateStrategiesFor } from "../shared/overload-strategy.mjs";
+import { normalizeStateStrategies, defaultOverloadSettings } from "../shared/overload-strategy.mjs";
 import { AccountLoginEmails, normalizeLoginEmail } from "./account-login-email.mjs";
 import { readAccountWebSession, writeAccountWebSession, webSessionPathForJob, inspectAccountWebSession, publicWebCredentialSync } from "./account-web-session.mjs";
 import { appendTimestampedAccountLog, hydrateAccountLog, readAccountLog, recordCredentialHistory, readCredentialHistory, writePrivateJsonAtomic } from "./account-history.mjs";
@@ -587,15 +587,15 @@ export function createConsoleApp(options = {}) {
     getConfig: () => sub2ApiSettingsConfig || sub2ApiMonitorConfig,
     backendIdentity: monitorBackendIdentity,
     getSettings: email => {
-      const defaults = consoleSettings.current.overloadAutoCooldownSettings;
+      const defaults = defaultOverloadSettings(consoleSettings.current.overloadAutoCooldownSettings);
       const config = sub2ApiSettingsConfig || sub2ApiMonitorConfig;
       const job = findJobByEmail(email);
       const type = normalizePlanType(job && getJobPlanType(job) || "unknown").toLowerCase();
       const binding = resolveSub2ApiProfileBinding(type);
       const policies = binding ? sub2ApiProfiles.get(binding)?.fingerprintPoolPolicies : config?.fingerprintPoolPolicies;
-      const groups = policies?.[type]?.overload ?? (defaults.stateConcurrencies ? stateStrategiesFor(defaults) : null);
-      // Legacy global groups remain a migration fallback until a PlanType has
-      // its own saved rules. Unknown classifications use the default action.
+      const groups = policies?.[type]?.overload;
+      // Unconfigured PlanTypes use the displayed default action. Only saved
+      // per-PlanType groups override it; retired global groups never do.
       const settings = groups ? { ...defaults, stateStrategies: groups } : defaults;
       return inspectionPaused(email) || [...jobs.forAccount(accountLoginEmails.key(email))].some(j => !j.deleted && j.codexEmailGate?.required)
         ? { ...settings, reauthorizeAfterCooldown: false } : settings;

@@ -2,6 +2,18 @@ export const DEFAULT_OVERLOAD_STRATEGY = Object.freeze({ strategy: "cooldown", c
 export const FINGERPRINT_STRATEGY_LABELS = Object.freeze({ match: "未降智", mismatch: "已降智", unknown: "无有效检测结论" });
 export const OVERLOAD_STATE_LABELS = Object.freeze({ mismatchedLongTerm: "降智长效", matchedLongTerm: "不降智长效", mismatchedRotation: "降智轮转", matchedRotation: "不降智轮转" });
 
+export function defaultOverloadSettings(value = {}) {
+  const { stateConcurrencies, stateEnabled, stateStrategies, ...settings } = value;
+  // Retired global groups stay on disk for compatibility. Only saved PlanType
+  // groups can override the default action shown in task settings.
+  if (stateConcurrencies || stateStrategies) {
+    // Group rules already superseded these older type switches.
+    delete settings.longTerm;
+    delete settings.rotating;
+  }
+  return settings;
+}
+
 export function stateStrategiesFor(settings = {}) {
   if (settings.stateStrategies) return structuredClone(settings.stateStrategies);
   const caps = stateConcurrenciesFor(settings);

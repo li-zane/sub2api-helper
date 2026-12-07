@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeStateStrategies, resolveOverloadStrategy, stateStrategiesFor } from '../shared/overload-strategy.mjs';
+import { defaultOverloadSettings, normalizeStateStrategies, resolveOverloadStrategy, stateStrategiesFor } from '../shared/overload-strategy.mjs';
 import { draftToPolicy, policyToDraft, validatePolicyDraft, validateAndSerializeAllProfilePolicies } from '../web/src/fingerprint-pool-policy.mjs';
 import { OverloadCooldown } from '../src/overload-cooldown.mjs';
 
@@ -27,6 +27,17 @@ const legacy = stateStrategiesFor({ stateConcurrencies: { matchedLongTerm: 6, mi
 assert.equal(legacy.matchedLongTerm.concurrency, 6);
 assert.equal(legacy.matchedRotation.enabled, false);
 assert.equal(legacy.mismatchedRotation.strategy, 'reduce-concurrency');
+const legacyDefaults = { cooldownMinutes: 360, rotating: false, stateConcurrencies: { matchedLongTerm: 4, mismatchedLongTerm: 1, matchedRotation: 4, mismatchedRotation: 1 }, stateEnabled: { matchedRotation: false } };
+const fallback = defaultOverloadSettings(legacyDefaults);
+assert.equal(resolveOverloadStrategy(fallback, 'mismatch', '轮转').strategy, 'cooldown');
+assert.equal(fallback.rotating, undefined, 'retired type switch cannot block the displayed default');
+assert.equal(resolveOverloadStrategy(defaultOverloadSettings({ ...legacyDefaults, strategy: 'cooldown' }), 'match', '长效').strategy, 'cooldown');
+assert.equal(resolveOverloadStrategy(defaultOverloadSettings({ ...legacyDefaults, strategy: 'reduce-concurrency', concurrency: 3 }), 'match', '长效').concurrency, 3);
+assert(Object.values(stateStrategiesFor(fallback)).every(rule => rule.enabled && rule.strategy === 'cooldown' && rule.cooldownMinutes === 360), 'unsaved PlanType editor must initialize from the current default');
+assert.equal(legacyDefaults.stateEnabled.matchedRotation, false, 'resolving defaults must not rewrite saved legacy data');
+assert.deepEqual(defaultOverloadSettings({ cooldownMinutes: 30, longTerm: false }), { cooldownMinutes: 30, longTerm: false }, 'standalone legacy type switches retain their API behavior');
+assert.equal(resolveOverloadStrategy({ ...fallback, stateStrategies: groups }, 'match', '长效').concurrency, 4, 'saved PlanType rule wins');
+console.log('OVERLOAD_DEFAULT_FALLBACK_PASS implicit/explicit cooldown; explicit reduction target; retired group switches; editor defaults; saved PlanType precedence; legacy data preserved');
 
 const draft = policyToDraft({ overload: groups });
 assert.deepEqual(draftToPolicy(draft).overload, groups);

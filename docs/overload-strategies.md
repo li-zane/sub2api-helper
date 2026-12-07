@@ -25,7 +25,7 @@
 {"enabled":true,"strategy":"reduce-concurrency","concurrency":1,"cooldownMinutes":30,"reductionMinutes":60}
 ```
 
-处理方式支持 `cooldown` 和 `reduce-concurrency`。旧版任务设置里的 `stateConcurrencies`、`stateEnabled` 作为迁移兼容保留；尚未保存分类规则的 PlanType 延续旧上限和开关，界面也会以旧值初始化。保存该 PlanType 的独立规则后，以 Sub2API 设置为准。
+处理方式支持 `cooldown` 和 `reduce-concurrency`。未保存独立过载规则的 PlanType 使用任务设置中的默认处理；默认未指定处理方式时采用冷却。旧版任务设置里的 `stateConcurrencies`、`stateEnabled` 等四组数据保留在存储中供兼容读取，运行时和未配置规则的编辑界面均不会用它们覆盖当前默认处理；旧四组数据附带的账号类型开关也不再介入此回退路径。保存某个 PlanType 的独立规则后，以对应 Sub2API 方案中的规则为准。
 
 尚未完成的降并发会在重试前核对当前策略；组关闭、分类改变或切换为冷却后取消旧调整。重启保留策略、冷却期限和恢复意图，相同格内不会重复执行已经完成的同一降并发操作。
 

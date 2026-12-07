@@ -8,7 +8,8 @@ async page => {
     const r = await fetch('/api/task-settings', { headers: { 'x-console-token': b.token, 'content-type': 'application/json' }, ...(patch ? { method: 'POST', body: JSON.stringify(patch) } : {}) });
     if (!r.ok) throw Error(await r.text()); return (await r.json()).settings;
   }, body);
-  await api({ overloadAutoCooldown: { strategy: 'cooldown', concurrency: 1, cooldownMinutes: 30 } });
+  await api({ overloadAutoCooldown: { strategy: 'cooldown', concurrency: 1, cooldownMinutes: 30,
+    rotating: false, stateConcurrencies: { matchedLongTerm: 4, mismatchedLongTerm: 1, matchedRotation: 4, mismatchedRotation: 1 }, stateEnabled: { matchedRotation: false } } });
   let failSave = false;
   let pool = { baseUrl: 'https://fixture.test', profiles: [{ id: 'default', name: '默认方案', fingerprintPoolPolicies: { free: { concurrency: { enabled: true, matchedLongTerm: 6, mismatchedLongTerm: 1, matchedRotation: 8, mismatchedRotation: 2 }, priority: { enabled: false } } } }], activeProfileId: 'default', planTypeBindings: { free: 'default', team: 'default' } };
   for (const route of ['**/api/sub2api/settings', '**/api/sub2api/monitor']) await page.route(route, async r => {
@@ -27,6 +28,17 @@ async page => {
   const selectFree = async d => { const t = d.getByRole('tab', { name: /^free|^Free/ }).first(); await t.click(); };
   const savePool = async d => { const response = page.waitForResponse(r => r.url().endsWith('/api/sub2api/settings') && r.request().method() === 'POST'); await d.getByRole('button', { name: '保存配置', exact: true }).click(); check((await response).ok(), 'pool save failed'); await d.waitFor({ state: 'hidden' }); };
 
+  await test('unconfigured-plan-editor-follows-default-cooldown-despite-legacy-caps', async () => {
+    const d = await openPool(); await selectFree(d);
+    const pane = d.locator('.fpp-overload-pane');
+    check((await pane.getByRole('combobox').allTextContents()).length === 4, 'missing overload groups');
+    check(await pane.getByRole('combobox').evaluateAll(nodes => nodes.every(node => node.value === 'cooldown')), 'unsaved PlanType inherited old reduce-concurrency rules');
+    check(await pane.getByRole('spinbutton').evaluateAll(nodes => nodes.every(node => node.value === '30')), 'unsaved PlanType did not inherit default cooldown duration');
+    check(await pane.getByRole('switch').evaluateAll(nodes => nodes.every(node => node.checked)), 'old global switches leaked into an unsaved PlanType');
+    await pane.scrollIntoViewIfNeeded(); await pane.screenshot({ path: evidence + '/overload-inherited-default-cooldown.png' });
+    await page.keyboard.press('Escape'); await d.waitFor({ state: 'hidden' });
+    check(saves.length === 0, 'viewing default rules saved an independent policy');
+  });
   await test('task-settings-has-default-action-and-no-four-group-controls', async () => {
     const d = await openTask(), section = d.locator('.task-overload-settings');
     check(await section.getByRole('heading', { name: '默认过载处理', exact: true }).count() === 1, 'default heading missing');

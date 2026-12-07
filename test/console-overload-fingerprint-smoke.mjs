@@ -7,6 +7,7 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { OVERLOAD_MESSAGE } from '../src/overload-monitor.mjs';
+import { stateStrategiesFor } from '../shared/overload-strategy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = await fs.mkdtemp(path.join(os.tmpdir(), 'overload-fingerprint-http-'));
@@ -85,6 +86,10 @@ try {
     const caps = { mismatchedLongTerm: 1, matchedLongTerm: 6, mismatchedRotation: 2, matchedRotation: 8 };
     await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: caps, strategy: "reduce-concurrency", concurrency: 3, threshold: 3, longTerm: false, rotating: false } });
     await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: { ...caps, matchedRotation: 0 } } }, 400);
+    const groups = stateStrategiesFor({ stateConcurrencies: caps });
+    const saveGroups = () => api('/api/sub2api/settings', { config: { baseUrl: poolUrl, adminApiKey: 'fixture-key',
+      fingerprintPoolPolicies: { free: { overload: groups } } } });
+    await saveGroups();
     overloaded = true;
     for (const account of accounts) { const j = await job(account.name); await api(`/api/jobs/${j.id}/overload-auto-cooldown`, { enabled: true }); }
     await waitFor(() => accounts.map(a => a.concurrency).join() === '6,1,8,2,3,3');
@@ -98,12 +103,16 @@ try {
     assert.equal((await job(accounts[0].name)).overloadAutoCooldown.strategyOverride, null);
     // Turning off a group must block new modifications while other groups run.
     await api('/api/task-settings', { overloadAutoCooldown: { stateEnabled: { matchedLongTerm: false } } });
+    assert.equal((await job(accounts[0].name)).overloadAutoCooldown.effectiveStrategy.strategy, 'reduce-concurrency', 'retired global switch must not change a saved PlanType rule');
+    groups.matchedLongTerm.enabled = false; await saveGroups();
     await api(`/api/sub2api/accounts/${normal.id}/concurrency`, { concurrency: 10 });
     await api('/api/task-settings', { overloadAutoCooldown: { stateConcurrencies: { matchedLongTerm: 5 } } });
     await api(`/api/jobs/${normal.id}/overload-auto-cooldown`, { enabled: true });
     assert.equal((await job(accounts[0].name)).overloadAutoCooldown.effectiveStrategy.strategy, 'skip');
     assert.equal(accounts[0].concurrency, 10);
     await api('/api/task-settings', { overloadAutoCooldown: { stateEnabled: { matchedLongTerm: true } } });
+    assert.equal((await job(accounts[0].name)).overloadAutoCooldown.effectiveStrategy.strategy, 'skip');
+    groups.matchedLongTerm = { ...groups.matchedLongTerm, enabled: true, concurrency: 5 }; await saveGroups();
     await waitFor(() => accounts[0].concurrency === 5);
     await api(`/api/jobs/${degraded.id}/overload-auto-cooldown`, { enabled: false });
     await api(`/api/sub2api/accounts/${degraded.id}/concurrency`, { concurrency: 10 });
@@ -111,7 +120,7 @@ try {
     await api(`/api/jobs/${degraded.id}/overload-auto-cooldown`, { enabled: true });
     await waitFor(() => accounts[1].concurrency === 2);
     await stop(); await start();
-    assert.equal((await job(accounts[0].name)).overloadAutoCooldown.settings.stateEnabled.matchedLongTerm, true);
+    assert.equal((await job(accounts[0].name)).overloadAutoCooldown.settings.stateStrategies.matchedLongTerm.enabled, true);
     assert.equal((await job(accounts[1].name)).overloadAutoCooldown.effectiveStrategy.stateKey, 'mismatchedRotation');
     console.log('OVERLOAD_FOUR_HTTP_PASS real verdicts + validity tags; independent caps 6/1/8/2; group off skips; group on applies; sparse patches; retired override rejected; type transition; validation; restart; no cooldown');
   } else {
