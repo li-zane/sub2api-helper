@@ -77,7 +77,7 @@ try {
   const protocol = await fs.readFile(path.join(root, "src/protocol-login.mjs"), "utf8");
   assert.match(protocol, /if \(args\.webOnly\) \{\s*await selectCodexProxy\(\)/, "ordinary Web login uses team preference too");
   const selection = protocol.slice(protocol.indexOf("async function selectCodexProxy()"), protocol.indexOf("let resumedOAuth"));
-  assert.match(selection, /identifyWebPlan[\s\S]*?preferTeam: true/, "shared selector prefers available team");
+  assert.match(selection, /identifyWebPlan[\s\S]*?preferTeam: !expectedWorkspace/, "ordinary login prefers Team; explicit switching preserves the requested workspace");
   assert(!/if \(process\.env\.TOSUB2_PHASED_PROXY !== "1"[^\n]*return;\s*const identity/.test(selection), "non-phased logins must select the workspace too");
 
   const server = await fs.readFile(path.join(root, "src/console-app.mjs"), "utf8");

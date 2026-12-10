@@ -109,7 +109,11 @@ try {
   await release(ids[3]); const webOnly = await waitJob(ids[3], j => !j.webLoginPending && j.webLoginCompletedAt);
   assert.equal(webOnly.canDownload, false); assert.equal(webOnly.status, "completed", "Web-only task completes without fabricating an OAuth export");
   assert.equal((await request(`/api/jobs/${ids[3]}/workspaces`)).status, 200);
-  assert.equal((await request(`/api/jobs/${ids[3]}/workspaces/switch`, { workspaceId: "fixture-workspace" })).status, 200);
+  const workspaceSwitch = await request(`/api/jobs/${ids[3]}/workspaces/switch`, { workspaceId: "fixture-workspace" });
+  assert.equal(workspaceSwitch.status, 200);
+  assert.equal(workspaceSwitch.data.job.workspaceOAuthPending.workspaceId, "fixture-workspace");
+  await waitJob(ids[3], j => j.status === "email_otp");
+  await request(`/api/jobs/${ids[3]}/cancel`, {});
   await assert.rejects(fs.access(path.join(output, ids[3], "sub2api-import-oauth.json")), { code: "ENOENT" });
   await request(`/api/jobs/${ids[4]}/web-login`, {});
   await waitJob(ids[4], j => j.status === "email_otp");
