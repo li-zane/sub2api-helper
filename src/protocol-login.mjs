@@ -19,6 +19,7 @@ import { recordWorkspaceHistory, recordAcceptedPhone } from "./credential-events
 import { readAccountWebSession, saveProtocolWebSession, normalizeHelperLoginProxy } from "./account-web-session.mjs";
 import { uniqueWorkspaceAccounts, isUsableWorkspaceAccount, isTeamWorkspaceAccount, webTokenWorkspaceId, workspaceProviderCode, isDeactivatedWorkspaceError } from "./workspace-accounts.mjs";
 import { workspaceSessionFromHtml } from "./auth-workspace-page.mjs";
+import { assertWorkspaceOAuthIdentity } from "./workspace-oauth-identity.mjs";
 
 const DEFAULT_CHATGPT_BASE = "https://chatgpt.com";
 const DEFAULT_AUTH_BASE = "https://auth.openai.com";
@@ -542,12 +543,18 @@ async function run() {
     };
     let checkpoint = null;
     let reauthenticationClient = null;
+    const expectedWorkspace = process.env.TOSUB2_EXPECTED_WORKSPACE_ID
+      ? { workspaceId: process.env.TOSUB2_EXPECTED_WORKSPACE_ID, planType: process.env.TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE } : null;
 
     async function selectCodexProxy() {
-      const identity = await identifyWebPlan(client, { chatgptBase, web,
-        allowPersonalFallback: true, preferTeam: true, verifyTokenWorkspace: true, historyRoot: path.dirname(sub2apiOutPath), email });
+      const identity = await identifyWebPlan(client, { chatgptBase,
+        web: expectedWorkspace ? { ...web, workspaceId: expectedWorkspace.workspaceId } : web,
+        allowPersonalFallback: !expectedWorkspace, preferTeam: !expectedWorkspace, verifyTokenWorkspace: !expectedWorkspace,
+        historyRoot: path.dirname(sub2apiOutPath), email });
+      if (expectedWorkspace && identity.workspaceId !== expectedWorkspace.workspaceId) throw new Error("WORKSPACE_OAUTH_MISMATCH: 已选择的工作空间不再可用，已停止授权");
       web = { ...web, workspaceId: identity.workspaceId, planType: identity.planType };
       codexOptions.currentWorkspaceId = identity.workspaceId || undefined;
+      codexOptions.verifiedWorkspaceId = expectedWorkspace?.workspaceId;
       codexOptions.allowedWorkspaceIds = identity.workspaceId ? [identity.workspaceId] : undefined;
       if (process.env.TOSUB2_PHASED_PROXY !== "1") return;
       const route = await requestCodexProxy(identity);
@@ -718,6 +725,23 @@ async function run() {
         sub2ApiOAuth: codex.provider === "sub2api" ? sub2ApiOAuth : null,
         oauth: codex,
       });
+      if (expectedWorkspace) {
+        assertWorkspaceOAuthIdentity(sub2apiExport.account, expectedWorkspace);
+        // Use one consistent metadata representation only after validating the
+        // newly issued token's signed workspace and plan claims.
+        const account = sub2apiExport.account, credentials = account.credentials;
+        credentials.plan_type = expectedWorkspace.planType;
+        account.account_id = expectedWorkspace.workspaceId;
+        account.plan_type = credentials.plan_type;
+        credentials.account_id = expectedWorkspace.workspaceId;
+        credentials.chatgpt_account_id = expectedWorkspace.workspaceId;
+        account.extra = { ...account.extra, account_id: expectedWorkspace.workspaceId,
+          chatgpt_account_id: expectedWorkspace.workspaceId, workspace_id: expectedWorkspace.workspaceId,
+          plan_type: credentials.plan_type };
+        sub2apiExport.data.accounts = [account];
+        // CLI may have persisted the candidate before metadata reconciliation.
+        delete sub2apiExport.persistedPath;
+      }
       if (sub2apiExport.persistedPath !== sub2apiOutPath) await writeJsonAtomic(sub2apiOutPath, sub2apiExport.data);
       await removeProtocolCheckpoint(checkpointPath);
       console.log(`[ok] Saved sub2api import: ${sub2apiOutPath}`);
@@ -1691,14 +1715,17 @@ export async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, pa
   }
 }
 
-async function loadWorkspaceSelectionPage(client, { authBase, payload, opened }) {
+async function loadWorkspaceSelectionPage(client, { authBase, payload, opened, verifiedWorkspaceId }) {
   const target = new URL(getContinueUrl(payload) || "/workspace", authBase);
   if (target.origin !== new URL(authBase).origin) throw new Error("WORKSPACE_SELECTION_ORIGIN_INVALID: Workspace page origin does not match the active flow");
   if (hasWorkspace(payload)) return payload;
   const page = opened || await client.follow(target.href, { referer: target.href, allowedOrigin: target.origin });
   assertWebAuthPageNotChallenge(page);
   if (new URL(page.finalUrl).origin !== target.origin) throw new Error("WORKSPACE_SELECTION_ORIGIN_INVALID: Workspace page origin does not match the active flow");
-  const session = workspaceSessionFromHtml(page.last?.text || "");
+  // The accounts API already proved this explicitly selected workspace usable.
+  // Preserve page/challenge/origin checks even when its HTML omits the list.
+  const session = workspaceSessionFromHtml(page.last?.text || "")
+    || (verifiedWorkspaceId ? { workspaces: [{ id: verifiedWorkspaceId }] } : null);
   if (!session) throw new Error("WORKSPACE_SELECTION_UNAVAILABLE: Workspace page did not include selectable workspaces");
   return { ...payload, continue_url: page.finalUrl, page: { type: "workspace" }, "oai-client-auth-session": session };
 }
@@ -2140,7 +2167,8 @@ async function followCodexAuthorization(client, options, authUrl, session) {
   }
   if (isWorkspaceSelectionPayload({ continue_url: authorized.finalUrl })) {
     const current = await loadWorkspaceSelectionPage(client, { authBase: options.authBase,
-      payload: { continue_url: authorized.finalUrl }, opened: authorized });
+      payload: { continue_url: authorized.finalUrl }, opened: authorized,
+      verifiedWorkspaceId: options.verifiedWorkspaceId === options.currentWorkspaceId ? options.verifiedWorkspaceId : null });
     return continueSelectedCodexAuthorization(client, options, current, { ...session, state, redirectUri: options.codexRedirectUri });
   }
 
@@ -2178,7 +2206,9 @@ async function continueSelectedCodexAuthorization(client, options, initial, oaut
   if (isAuthLoginPage(next) || isEmailOtpSendPayload(current)) {
     current = await continueCodexLogin(client, options, oauth, { url: next, payload: current });
   }
-  if (isWorkspaceSelectionPayload(current)) current = await loadWorkspaceSelectionPage(client, { authBase: options.authBase, payload: current });
+  if (isWorkspaceSelectionPayload(current)) current = await loadWorkspaceSelectionPage(client, {
+    authBase: options.authBase, payload: current,
+    verifiedWorkspaceId: options.verifiedWorkspaceId === options.currentWorkspaceId ? options.verifiedWorkspaceId : null });
   if (isPhoneBindingRequired(current)) {
     oauth = { ...oauth, addPhoneUrl: getContinueUrl(current) || `${options.authBase}/add-phone` };
     await options.saveCheckpoint?.("phone_required", { oauth });

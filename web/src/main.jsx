@@ -5143,7 +5143,9 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
       onWorkspaceSwitched?.();
       setCurrentWorkspaceId(workspace.id);
       setWorkspaces((current) => current.map((item) => ({ ...item, current: item.id === workspace.id })));
-      if (data.sub2api?.error) {
+      if (data.job?.workspaceOAuthPending) {
+        notify(`已选择“${workspace.name || workspace.id}”，正在重新授权；凭据核对通过后更新号池。`);
+      } else if (data.sub2api?.error) {
         notify(`已切换到“${workspace.name || workspace.id}”，PlanType 已更新；号池同步失败：${data.sub2api.error}`);
       } else if (data.sub2api?.statusRefreshError) {
         notify(`已切换到“${workspace.name || workspace.id}”，号池中 ${data.sub2api.updated || 0} 条凭据已更新，但状态刷新失败：${data.sub2api.statusRefreshError}`);

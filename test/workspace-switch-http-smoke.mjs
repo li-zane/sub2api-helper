@@ -56,6 +56,11 @@ await fs.writeFile(metadataPath, `${JSON.stringify({
 }, null, 2)}\n`);
 
 await seedWebSession(outputPath);
+const webOnly = process.argv.includes("--web-only");
+const originalOAuth = await fs.readFile(outputPath, "utf8");
+if (webOnly) await fs.rm(outputPath);
+const trace = path.join(outputRoot, "trace.jsonl"), gate = path.join(outputRoot, "gate"), scenario = path.join(outputRoot, "scenario");
+await fs.writeFile(scenario, "success");
 
 const officialApi = http.createServer((req, res) => {
   res.setHeader("content-type", "application/json");
@@ -116,6 +121,8 @@ const consoleProcess = spawn(process.execPath, [
   env: {
     ...process.env,
     ONBOARDING_OUTPUT_ROOT: outputRoot,
+    ONBOARDING_PROTOCOL_SCRIPT: path.join(projectRoot, "test/mock-workspace-switch-protocol.mjs"),
+    WORKSPACE_SWITCH_TRACE: trace, WORKSPACE_SWITCH_GATE: gate, WORKSPACE_SWITCH_SCENARIO: scenario,
     CHATGPT_BASE: officialBase,
     AUTH_BASE: officialBase,
     TOSUB2_SESSION_NATIVE_HTTP: "1",
@@ -184,21 +191,32 @@ try {
   assert.equal(afterSwitchList.workspaces.workspaces.find((item) => item.id === organizationId).current, false);
   assert.equal(afterSwitchList.workspaces.workspaces.find((item) => item.id === personalId).current, true);
 
-  const saved = JSON.parse(await fs.readFile(outputPath, "utf8"));
-  const account = saved.accounts[0];
+  assert.equal(switched.job.workspaceOAuthPending.workspaceId, personalId);
+  assert.equal(switched.job.canDownload, false);
+  if (webOnly) await assert.rejects(fs.access(outputPath));
+  else assert.equal(await fs.readFile(outputPath, "utf8"), originalOAuth, "selection cannot relabel old OAuth tokens");
+  assert.equal((await fetch(`${baseUrl}/api/jobs/${accountId}/download`, { headers })).status, 409);
+  await fs.writeFile(gate, "go");
+  let completed;
+  for (const deadline = Date.now() + 15000; Date.now() < deadline;) {
+    const data = await (await fetch(`${baseUrl}/api/jobs`, { headers })).json();
+    completed = data.jobs.find(item => item.id === accountId);
+    if (completed.status === "completed" && !completed.workspaceOAuthPending) break;
+    await delay(50);
+  }
+  assert.equal(completed.status, "completed", JSON.stringify(completed));
+  assert.equal(completed.workspaceOAuthPending, null);
+  assert.equal(completed.canDownload, true);
+  const account = JSON.parse(await fs.readFile(outputPath, "utf8")).accounts[0];
   assert.equal(account.account_id, personalId);
-  assert.equal(account.plan_type, "free");
-  assert.equal(account.credentials.account_id, personalId);
-  assert.equal(account.credentials.chatgpt_account_id, personalId);
   assert.equal(account.credentials.plan_type, "free");
-  assert.equal(account.extra.workspace_id, personalId);
-  assert.equal(account.extra.workspace_structure, "personal");
-  assert.equal(account.extra.plan_type, "free");
-  assert.equal(account.credentials.access_token, accessToken);
+  assert.equal(account.credentials.refresh_token, "new-workspace-refresh");
+  assert.notEqual(account.credentials.access_token, accessToken);
+  assert.deepEqual(JSON.parse((await fs.readFile(trace, "utf8")).trim()), { mode: "full", expectedWorkspaceId: personalId, expectedPlanType: "free" });
 
   const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8"));
   assert.equal(metadata.workspace_plan_type, "free");
-  console.log("workspace switch HTTP smoke passed");
+  console.log("WORKSPACE_SWITCH_HTTP_PASS full OAuth required; original file preserved while pending; validated candidate committed; webOnly=" + webOnly);
 } catch (error) {
   error.message = `${error.message}\nConsole output:\n${logs}`;
   throw error;

@@ -56,6 +56,7 @@ import { IMPORT_FINGERPRINT_ACTION, isRedundantTaskUpload, isRedundantTaskAuthor
 import { LoginTimeouts } from "./login-timeout.mjs";
 import { authOutputStages } from "./auth-output-stage.mjs";
 import { accountRateLimit } from "./account-rate-limit.mjs";
+import { assertWorkspaceOAuthIdentity } from "./workspace-oauth-identity.mjs";
 import { usageRestricted } from "../web/src/codex-eligibility.mjs";
 import { smsOrderLog } from "./sms-order-cost.mjs";
 import { SmsCancellations } from "./sms-cancellations.mjs";
@@ -2102,7 +2103,9 @@ export function createConsoleApp(options = {}) {
       const workspaceId = normalizeSub2ApiAccountId(body?.workspaceId);
       if (!workspaceId) throw httpError(400, "工作空间 ID 无效");
       await withEmailJobLock(job.email, async () => {
-        if ((!job.resultSaved && !job.webSessionAvailable) || !canForceRelogin(job)) {
+        if ((!job.resultSaved && !job.webSessionAvailable) || !canForceRelogin(job)
+          || job.workspaceOAuthPending && isActive(job.status)
+          || ["pending", "queued", "running"].includes(job.autoTaskStatus)) {
           throw httpError(409, "当前账号不能切换工作空间，请等待当前操作完成");
         }
         const available = await listAccountWorkspaces(job);
@@ -2110,43 +2113,28 @@ export function createConsoleApp(options = {}) {
         if (!target || !isAccountWorkspaceAvailable(target)) {
           throw httpError(409, accountWorkspaceAvailabilityLabel(target));
         }
+        if (!target.planType) throw httpError(409, "目标工作空间没有可核对的套餐，已停止切换");
         const result = await switchAccountWorkspace(job, workspaceId);
         job.workspacePlanType = result.planType || target.planType || null;
-        recordJobOperation(job, "workspace_switch");
-        job.prompt = `已切换到 ${target.name || target.id}`;
+        job.workspaceAccountId = target.id;
+        job.workspaceOAuthPending = { workspaceId: target.id, planType: job.workspacePlanType,
+          requestedAt: new Date().toISOString() };
+        appendJobLog(job, `[workspace] 已选择 ${target.name || target.id}（PlanType ${job.workspacePlanType || "未知"}）；旧 Codex refresh token 仍属于原工作空间，已暂停号池同步并排队重新授权。\n`);
         touch(job);
         await saveJobMetadata(job);
-        // A workspace switch changes the OAuth account identity and PlanType in
-        // the local import file. If this account already exists in Sub2API,
-        // update those existing records in place so a later upload cannot create
-        // a second account for the same email and leave the pool out of sync.
-        let sub2api = null;
+        const config = sub2ApiSettingsConfig;
+        const poolState = getSub2ApiAccountStatusForJob(job);
+        const sub2api = { configured: Boolean(config?.baseUrl && config?.adminApiKey), pending: Boolean(config?.baseUrl && config?.adminApiKey),
+          matched: poolState.accountIds?.length || 0, updated: 0,
+          accountIds: [...(poolState.accountIds || [])] };
         try {
-          sub2api = job.resultSaved ? await synchronizeSub2ApiWorkspaceAccount(job) : { configured: false, matched: 0, updated: 0 };
-          if (sub2api?.updated) {
-            appendJobLog(job, `[workspace] 已同步更新 Sub2API 号池中的 ${sub2api.updated} 条账号记录。\n`);
-            touch(job);
-            await saveJobMetadata(job);
-          }
-          // Refresh the status snapshot before returning the job so the UI
-          // immediately shows the preserved remote id and new PlanType. This is
-          // also needed when no matching remote row exists, otherwise an older
-          // cached pool entry could survive the workspace switch response.
-          if (sub2api?.configured) {
-            try {
-              await loadSub2ApiAccountStatus({ forceRefresh: true });
-            } catch (error) {
-              sub2api.statusRefreshError = String(error?.message || error).slice(0, 500);
-            }
-          }
+          await forceReloginJob(job, {}, { unified: true, workspaceSwitch: true,
+            poolRefreshAction: sub2api.configured ? "workspace-switch" : null, skipPoolRefresh: !sub2api.configured });
         } catch (error) {
-          const message = String(error?.message || error).slice(0, 500);
-          sub2api = { configured: true, matched: 0, updated: 0, accountIds: [], error: message };
-          appendJobLog(job, `[workspace] 工作空间已切换，但同步 Sub2API 号池失败：${message}\n`);
-          touch(job);
+          job.lastError = `工作空间重新授权未能启动：${String(error?.message || error).slice(0, 400)}`;
           await saveJobMetadata(job);
+          throw error;
         }
-        finishAccountLogOperation(job, job.logOperation, sub2api?.error ? "failed" : "completed");
         sendJson(res, 200, { job: publicJob(job), workspaces: result, sub2api });
         return;
       });
@@ -2752,6 +2740,12 @@ export function createConsoleApp(options = {}) {
     job.runResultSaved = false;
     job.runId = runId;
     job.runMode = mode;
+    job.workspaceOAuthTarget = ["full", "refresh"].includes(mode)
+      ? job.workspaceOAuthPending || (job.workspaceAccountId
+        ? { workspaceId: job.workspaceAccountId, planType: getJobPlanType(job) } : null) : null;
+    const outputPath = job.workspaceOAuthTarget
+      ? path.join(path.dirname(job.outputPath), `workspace-oauth-${runId}.json`) : job.outputPath;
+    job.workspaceOAuthCandidatePath = outputPath === job.outputPath ? null : outputPath;
     job.inCodexSignIn = false;
     job.mailOtpRequestedAt = null;
     const args = mode === "web_login"
@@ -2763,7 +2757,7 @@ export function createConsoleApp(options = {}) {
           "--refresh-sub2api",
           job.outputPath,
           "--sub2api-out",
-          job.outputPath,
+          outputPath,
           "--verbose",
         ]
       : mode === "totp_setup"
@@ -2795,7 +2789,7 @@ export function createConsoleApp(options = {}) {
           "--output-mode",
           "sub2api",
           "--sub2api-out",
-          job.outputPath,
+          outputPath,
           "--checkpoint",
           job.checkpointPath,
           "--resume-checkpoint",
@@ -2813,6 +2807,8 @@ export function createConsoleApp(options = {}) {
         TOSUB2_CLI_PROFILE_ROOT: path.join(OUTPUT_ROOT, "codex-cli-profiles"),
         TOSUB2_CLI_PROFILE_EMAIL: job.email,
         TOSUB2_WEB_SESSION_PATH: mode === "web_login" ? webLoginCandidatePath(job) : webSessionPathForJob(job),
+        TOSUB2_EXPECTED_WORKSPACE_ID: job.workspaceOAuthTarget?.workspaceId || "",
+        TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE: job.workspaceOAuthTarget?.planType || "",
         TOSUB2_CREDENTIAL_HISTORY_ROOT: path.dirname(job.outputPath),
         TOSUB2_LOGIN_RUN_ID: runId,
         CHATGPT_TOTP_SECRET: job.totpSecret || "",
@@ -2898,6 +2894,8 @@ export function createConsoleApp(options = {}) {
       void withEmailJobLock(job.email, () => handleChildClose(job, { code, signal, mode, runId }))
         .catch((error) => {
           void handleChildCloseFailure(job, mode, runId, error);
+        }).finally(async () => {
+          if (outputPath !== job.outputPath) await removePrivateFile(outputPath);
         });
     });
   }
@@ -2907,12 +2905,18 @@ export function createConsoleApp(options = {}) {
     const operation = job.logOperation;
     try { await job.phoneCredentialWrite; return await handleChildCloseRun(job, outcome); }
     finally {
+      if (job.runId === outcome.runId && job.workspaceOAuthCandidatePath) {
+        await removePrivateFile(job.workspaceOAuthCandidatePath);
+        job.workspaceOAuthCandidatePath = null;
+        job.resultSaved = await fileExists(job.outputPath);
+        await saveJobMetadata(job);
+      }
       if (!shuttingDown && activeSessionReset(job) && outcome.mode !== "web_login" && (outcome.code !== 0 || !job.runResultSaved)) {
         await accountSessionResets.fail(job.email, job.lastError || job.prompt || "会话重建未完成");
         overloadCooldown.trigger();
       }
       if (operation && !(operation.type === "session_reset" && activeSessionReset(job)))
-        finishAccountLogOperation(job, operation, outcome.code === 0 ? "completed" : "failed");
+        finishAccountLogOperation(job, operation, outcome.code === 0 && job.status === "completed" ? "completed" : "failed");
     }
   }
 
@@ -2943,8 +2947,45 @@ export function createConsoleApp(options = {}) {
       scheduleQueuedJobs();
       return;
     }
-    if (!isTerminalStatus(job.status) && code === 0 && job.runResultSaved && (await fileExists(job.outputPath))) {
+    if (!isTerminalStatus(job.status) && code === 0 && job.runResultSaved && (await fileExists(job.workspaceOAuthCandidatePath || job.outputPath))) {
       if (job.codexEmailGate?.required && ["full", "refresh"].includes(mode)) setCodexEmailGate(job, false);
+      if (job.workspaceOAuthTarget) {
+        const pendingWorkspace = job.workspaceOAuthTarget;
+        let exported;
+        try { exported = await privateJsonIfPresent(job.workspaceOAuthCandidatePath || job.outputPath); }
+        catch { exported = null; }
+        try {
+          assertWorkspaceOAuthIdentity(exported?.accounts?.[0], pendingWorkspace);
+        } catch (error) {
+          job.status = "failed";
+          job.workspaceOAuthPending = { ...pendingWorkspace, requestedAt: pendingWorkspace.requestedAt || new Date().toISOString() };
+          job.workspacePlanType = pendingWorkspace.planType;
+          job.workspaceAccountId = pendingWorkspace.workspaceId;
+          job.prompt = "授权凭据与所选工作空间不一致，号池保持未更新";
+          job.lastError = String(error?.message || error).slice(0, 500);
+          job.resultSaved = await fileExists(job.outputPath);
+          await removePrivateFile(job.workspaceOAuthCandidatePath);
+          job.workspaceOAuthCandidatePath = null;
+          job.completedAt = null;
+          job.poolRefreshReady = false;
+          job.poolRefreshDueAt = null;
+          if (job.poolRefreshAction) recordPoolRefreshFailure(job, "authorization", error);
+          else appendJobLog(job, `[workspace] ${job.lastError}；原号池凭据未覆盖。\n`);
+          touch(job);
+          await saveJobMetadata(job);
+          scheduleQueuedJobs();
+          return;
+        }
+        if (job.workspaceOAuthCandidatePath) {
+          await writePrivateJsonAtomic(job.outputPath, exported);
+          await removePrivateFile(job.workspaceOAuthCandidatePath);
+          job.workspaceOAuthCandidatePath = null;
+        }
+        job.workspaceOAuthPending = null;
+        job.workspaceOAuthTarget = null;
+        job.workspaceAccountId = pendingWorkspace.workspaceId;
+        job.workspacePlanType = pendingWorkspace.planType;
+      }
       job.planType = await readPlanTypeFromOutput(job.outputPath);
       await reconcilePlanAutomations(job, job.planType);
       if (job.webSessionMonitorRepair) {
@@ -3051,6 +3092,7 @@ export function createConsoleApp(options = {}) {
     if (!["failed", "mfa_failed", "canceled", "reauth_required", "resume_available"].includes(job.status)) {
       throw httpError(409, "当前任务不需要重新授权");
     }
+    if (job.workspaceOAuthPending) return authorizeJob(job, options);
     job.webSessionMaintenancePause = null;
     const retryingSecurityCheck = Boolean(job.securityCheckRequired);
     job.proxyUrl = effectiveAccountProxyUrl(job.proxyUrl, consoleSettings.current.globalProxyUrl);
@@ -3126,6 +3168,14 @@ export function createConsoleApp(options = {}) {
       await synchronizePoolRefresh(job);
       return;
     }
+    // A valid refresh token can still be bound to the previously selected
+    // workspace. Workspace switches always require a full Web/Codex OAuth flow.
+    if (job.workspaceOAuthPending) {
+      await forceReloginJob(job, options, { ...context, unified: true, workspaceSwitch: true,
+        poolRefreshAction: sub2ApiSettingsConfig?.baseUrl && sub2ApiSettingsConfig?.adminApiKey ? "workspace-switch" : null,
+        skipPoolRefresh: !(sub2ApiSettingsConfig?.baseUrl && sub2ApiSettingsConfig?.adminApiKey) });
+      return;
+    }
     const saved = job.resultSaved ? await privateJsonIfPresent(job.outputPath) : null;
     const refreshToken = saved?.type === "sub2api-data" && saved.accounts?.[0]?.credentials?.refresh_token;
     if (typeof refreshToken === "string" && refreshToken.trim()) {
@@ -3141,6 +3191,12 @@ export function createConsoleApp(options = {}) {
     if (job.webLoginPreviousState) throw httpError(409, "Web 登录仍在运行，请等待完成或取消后再授权");
     if (!(context.unified ? canForceRelogin(job) : job.status === "completed") || !job.resultSaved) {
       throw httpError(409, "只能为已经完成的任务重新生成授权");
+    }
+    if (job.workspaceOAuthPending) {
+      await forceReloginJob(job, options, { ...context, unified: true, workspaceSwitch: true,
+        poolRefreshAction: sub2ApiSettingsConfig?.baseUrl && sub2ApiSettingsConfig?.adminApiKey ? "workspace-switch" : null,
+        skipPoolRefresh: !(sub2ApiSettingsConfig?.baseUrl && sub2ApiSettingsConfig?.adminApiKey) });
+      return;
     }
     // A refresh fallback must start from the current Web session, not resume an
     // unrelated older OAuth challenge. Clear it under the caller's email lock.
@@ -3288,6 +3344,7 @@ export function createConsoleApp(options = {}) {
   async function reconcilePlanAutomations(job, planType, { observedOnWeb = false } = {}) {
     const plan = normalizePlanType(planType);
     if (!plan || accountAutomationBlocked(job.email)) return;
+    if (job.workspaceOAuthPending) return;
     const codexPaused = sessionResetAutomationPaused(job.email);
     if (codexPaused && !observedOnWeb) return;
     const previousPlan = normalizePlanType(job.planAutomationPlanType || getJobPlanType(job));
@@ -3488,6 +3545,9 @@ export function createConsoleApp(options = {}) {
     job.webLoginOriginalHash = metadata.web_login_original_hash;
     job.webLoginCompletedAt = metadata.web_login_completed_at || null;
     job.webLoginError = metadata.web_login_error || null;
+    job.workspaceOAuthPending = metadata.workspace_oauth_pending && typeof metadata.workspace_oauth_pending === "object"
+      ? metadata.workspace_oauth_pending : null;
+    job.workspaceAccountId = job.workspaceOAuthPending?.workspaceId || metadata.workspace_account_id || null;
     const previous = metadata.web_login_previous_state;
     if (!previous || !isTerminalStatus(previous.status)) return;
     if (metadata.queued_mode === "web_login" && ["queued", "starting"].includes(metadata.status)) {
@@ -3952,14 +4012,17 @@ export function createConsoleApp(options = {}) {
       job.autoRepairPendingAccountIds = [...new Set(context.autoRepair.accountIds || [])];
       job.autoRepairPendingBackend = context.autoRepair.backend || null;
     }
-    beginAuthorizationAutomationAttempt(job, context.autoRepair ? "sub2api_monitor" : "manual_relogin");
+    beginAuthorizationAutomationAttempt(job, context.workspaceSwitch ? "workspace_switch" : context.autoRepair ? "sub2api_monitor" : "manual_relogin");
     // Restoring one durable reset continues its existing log across restarts.
     if (!context.resumeSessionReset || job.logOperation?.type !== "session_reset")
-      recordJobOperation(job, context.sessionReset ? "session_reset" : context.autoRepair ? "automatic_relogin" : context.unified ? "reauthorize" : "relogin");
-    if (!context.autoRepair && !context.authorizeOnly) {
-      beginPoolRefresh(job, context.poolRefreshAction || "relogin");
+      recordJobOperation(job, context.sessionReset ? "session_reset" : context.workspaceSwitch ? "workspace_switch"
+        : context.autoRepair ? "automatic_relogin" : context.unified ? "reauthorize" : "relogin");
+    if (!context.autoRepair && !context.authorizeOnly && !context.skipPoolRefresh) {
+      beginPoolRefresh(job, context.workspaceSwitch ? "workspace-switch" : context.poolRefreshAction || "relogin");
     }
-    appendJobLog(job, context.unified
+    appendJobLog(job, context.workspaceSwitch
+      ? "\n[authorize] 路径：工作空间已更换，跳过原空间的 OAuth 刷新令牌，复用 Web 会话并为所选空间重新授权。\n"
+      : context.unified
       ? "\n[authorize] 路径：没有可刷新的 Codex OAuth 凭据，检测并复用 Web 会话；失效时先登录 Web，再通过授权链接完成 Codex OAuth。\n"
       : `\n[relogin] 第 ${job.attempt} 次授权：跳过 OAuth 刷新，检测 Web 会话；失效时先重新登录 Web，再通过授权链接完成 Codex OAuth。\n`);
     if (job.hasTotpCredential && !job.totpSecret) {
@@ -5521,6 +5584,7 @@ export function createConsoleApp(options = {}) {
   }
 
   async function downloadResult(res, job) {
+    if (job.workspaceOAuthPending) throw httpError(409, "工作空间正在重新授权，请等待凭据与所选空间核对完成后再下载");
     if (!job.resultSaved || !(await fileExists(job.outputPath))) {
       sendJson(res, 409, { error: "The sub2api import file is not ready" });
       return;
@@ -5548,6 +5612,7 @@ export function createConsoleApp(options = {}) {
 
     const selected = uniqueIds.map((id) => jobs.get(id));
     if (selected.some((job) => !job)) throw httpError(404, "部分任务不存在，请刷新页面后重试");
+    if (selected.some(job => job.workspaceOAuthPending)) throw httpError(409, "选中的账号包含尚未完成工作空间授权的任务");
     const downloadable = selected.filter((job) => job.resultSaved);
     if (downloadable.length === 0) throw httpError(409, "选中的任务里没有已完成的导入文件");
 
@@ -5581,6 +5646,7 @@ export function createConsoleApp(options = {}) {
   }
 
   async function buildSub2ApiUploadPayload(downloadable) {
+    if (downloadable.some(job => job.workspaceOAuthPending)) throw httpError(409, "工作空间正在重新授权，旧凭据暂不允许同步到号池");
     const accounts = [];
     const proxies = [];
     for (const job of downloadable) {
@@ -5602,6 +5668,7 @@ export function createConsoleApp(options = {}) {
   }
 
   async function uploadJobsToSub2Api(selected, config, profileState = snapshotSub2ApiProfileState(), { recoverAuthorization = false } = {}) {
+    if (selected.some(job => job.workspaceOAuthPending)) throw httpError(409, "工作空间已切换，必须先完成匹配该空间的 Codex OAuth 授权");
     if (selected.some(job => activeSessionReset(job))) throw httpError(409, "会话重建正在进行，将在授权完成后统一更新号池凭据");
     if (!recoverAuthorization && selected.some(job => job.proxyMoveFromIds?.length)) {
       throw httpError(409, "账号正在更换绑定，请等待重新登录与号池同步完成");
@@ -8296,7 +8363,7 @@ export function createConsoleApp(options = {}) {
   }
 
   function normalizePoolRefreshAction(value) {
-    return ["cooldown", "switch-proxy", "relogin", "reauthorize", "session-reset"].includes(value) ? value : null;
+    return ["cooldown", "switch-proxy", "relogin", "reauthorize", "session-reset", "workspace-switch"].includes(value) ? value : null;
   }
 
   function normalizeSub2ApiProxyList(payload) {
@@ -9500,6 +9567,7 @@ export function createConsoleApp(options = {}) {
       smsError: job.smsError,
       securityCheckRequired: Boolean(job.securityCheckRequired),
       webSessionAvailable: Boolean(job.webSessionAvailable),
+      workspaceOAuthPending: job.workspaceOAuthPending || null,
       webSessionVerifiedAt: job.webSessionVerifiedAt || null,
       webCredentialSync: publicWebCredentialSync(job, planType, { blocked }),
       webSessionReadError: job.webSessionReadError || null,
@@ -9784,12 +9852,12 @@ export function createConsoleApp(options = {}) {
       sub2apiConcurrency: sub2ApiStatus.concurrency,
       sub2apiAccountId: sub2ApiStatus.accountId,
       sub2apiAccountIds: sub2ApiStatus.accountIds,
-      canDownload: Boolean(job.resultSaved),
+      canDownload: Boolean(job.resultSaved && !job.workspaceOAuthPending),
       canCancel: isActive(job.status) || Boolean(activeSessionReset(job) || job.poolRefreshAction),
       sub2apiPlanType: sub2ApiStatus.planType,
       canRetry: !blocked && ["failed", "mfa_failed", "canceled", "reauth_required", "resume_available"].includes(job.status),
       canResume: canResumeAuthorization(job),
-      canRegenerate: !blocked && job.status === "completed" && job.resultSaved,
+      canRegenerate: !blocked && !job.workspaceOAuthPending && job.status === "completed" && job.resultSaved,
       canForceRelogin: canForceRelogin(job) && !activeSessionReset(job),
       canResetSessions: canResetAccountSessions(job),
       sessionReset: accountSessionResets.publicState(job.email),
@@ -10290,6 +10358,10 @@ export function createConsoleApp(options = {}) {
       const config = sub2ApiSettingsConfig;
       if (!config?.baseUrl || !config?.adminApiKey) throw new Error("尚未配置 Sub2API 后端和管理员 API Key");
       if (action === "session-reset") await synchronizeSessionResetCredentials(job);
+      else if (action === "workspace-switch") {
+        await synchronizeSub2ApiWorkspaceAccount(job);
+        await loadSub2ApiAccountStatus({ forceRefresh: true });
+      }
       else await uploadJobsToSub2Api([job], config, snapshotSub2ApiProfileState(), { recoverAuthorization: true });
       if (job.poolRefreshCancellationRequested) return false;
       job.poolRefreshAction = null;
@@ -12019,6 +12091,8 @@ export function createConsoleApp(options = {}) {
           pool_only: Boolean(job.poolOnly),
           plan_type: job.planType || null,
           workspace_plan_type: job.workspacePlanType || null,
+          workspace_account_id: job.workspaceAccountId || null,
+          workspace_oauth_pending: job.workspaceOAuthPending || null,
           plan_automation_plan_type: job.planAutomationPlanType || null,
           completed_at: job.completedAt || null,
           started_at: job.startedAt || null,

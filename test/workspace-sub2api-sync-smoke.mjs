@@ -80,6 +80,9 @@ const putRequests = [];
 let batchRequests = 0;
 
 await seedWebSession(outputPath);
+const originalOAuth = await fs.readFile(outputPath, "utf8");
+const trace = path.join(outputRoot, "trace.jsonl"), gate = path.join(outputRoot, "gate"), scenario = path.join(outputRoot, "scenario");
+await fs.writeFile(scenario, "success");
 
 const officialApi = http.createServer((req, res) => {
   res.setHeader("content-type", "application/json");
@@ -104,6 +107,10 @@ const sub2api = http.createServer(async (req, res) => {
     return;
   }
   const updateMatch = /^\/api\/v1\/admin\/accounts\/(\d+)$/.exec(req.url || "");
+  if (req.method === "GET" && updateMatch) {
+    res.end(JSON.stringify({ data: remoteAccounts.find(account => account.id === Number(updateMatch[1])) }));
+    return;
+  }
   if (req.method === "PUT" && updateMatch) {
     const body = JSON.parse(await readBody(req));
     putRequests.push({ id: Number(updateMatch[1]), body });
@@ -132,21 +139,28 @@ const uploadConfig = {
   activeProfileId: "default",
   planTypeBindings: { free: "free-plan" },
 };
-const consoleProcess = spawn(process.execPath, [path.join(projectRoot, "src", "console-server.mjs"), "--host", "127.0.0.1", "--port", String(consolePort)], {
+const launchConsole = () => spawn(process.execPath, [path.join(projectRoot, "src", "console-server.mjs"), "--host", "127.0.0.1", "--port", String(consolePort)], {
   cwd: projectRoot,
-  env: { ...process.env, ONBOARDING_OUTPUT_ROOT: outputRoot, CHATGPT_BASE: officialBase, AUTH_BASE: officialBase, TOSUB2_SESSION_NATIVE_HTTP: "1", SUB2API_MONITOR_ENABLED: "0" },
+  env: { ...process.env, ONBOARDING_OUTPUT_ROOT: outputRoot,
+    ONBOARDING_PROTOCOL_SCRIPT: path.join(projectRoot, "test/mock-workspace-switch-protocol.mjs"),
+    WORKSPACE_SWITCH_TRACE: trace, WORKSPACE_SWITCH_GATE: gate, WORKSPACE_SWITCH_SCENARIO: scenario,
+    WORKSPACE_SWITCH_STALE_ID: personalId, CHATGPT_BASE: officialBase, AUTH_BASE: officialBase, TOSUB2_SESSION_NATIVE_HTTP: "1", SUB2API_MONITOR_ENABLED: "0" },
   stdio: ["ignore", "pipe", "pipe"],
   windowsHide: true,
 });
 let logs = "";
-consoleProcess.stdout.setEncoding("utf8");
-consoleProcess.stderr.setEncoding("utf8");
-consoleProcess.stdout.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-20_000); });
-consoleProcess.stderr.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-20_000); });
+let consoleProcess = launchConsole();
+function captureLogs() {
+  consoleProcess.stdout.setEncoding("utf8");
+  consoleProcess.stderr.setEncoding("utf8");
+  consoleProcess.stdout.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-20_000); });
+  consoleProcess.stderr.on("data", (chunk) => { logs = `${logs}${chunk}`.slice(-20_000); });
+}
+captureLogs();
 
 try {
   const bootstrap = await waitForJson(`http://127.0.0.1:${consolePort}/api/bootstrap`);
-  const headers = { "x-console-token": bootstrap.token, "content-type": "application/json" };
+  let headers = { "x-console-token": bootstrap.token, "content-type": "application/json" };
   const settings = await fetch(`http://127.0.0.1:${consolePort}/api/sub2api/settings`, {
     method: "POST",
     headers,
@@ -162,10 +176,27 @@ try {
   const switchText = await switchResponse.text();
   assert.equal(switchResponse.status, 200, `${switchText}\n${logs}`);
   const switched = JSON.parse(switchText);
-  assert.equal(switched.sub2api.updated, 2);
-  assert.deepEqual(switched.sub2api.accountIds, [String(remoteId), "78"]);
+  assert.equal(switched.sub2api.pending, true);
+  assert.equal(switched.sub2api.updated, 0);
+  assert.equal(putRequests.length, 0);
+  assert.equal(await fs.readFile(outputPath, "utf8"), originalOAuth);
+  const blockedUpload = await fetch(`http://127.0.0.1:${consolePort}/api/sub2api/upload`, {
+    method: "POST", headers, body: JSON.stringify({ ids: [jobId], config: uploadConfig }),
+  });
+  assert.equal(blockedUpload.status, 409, await blockedUpload.text());
+  await fs.writeFile(gate, "go");
+  const getJob = async () => (await (await fetch(`http://127.0.0.1:${consolePort}/api/jobs`, { headers })).json()).jobs.find(j => j.id === jobId);
+  const waitJob = async predicate => {
+    for (const deadline = Date.now() + 15000; Date.now() < deadline;) {
+      const j = await getJob(); if (predicate(j)) return j;
+      await delay(50);
+    }
+    throw Error("workspace OAuth timeout\n" + logs);
+  };
+  const completed = await waitJob(j => j.status === "completed" && !j.workspaceOAuthPending && !j.poolRefreshAction);
+  assert.equal(completed.workspaceOAuthPending, null);
   assert.equal(switched.job.planType, "free");
-  assert.equal(switched.job.sub2apiPlanType, "free");
+  assert.equal(completed.sub2apiPlanType, "free");
   assert.equal(putRequests.length, 2);
   assert.deepEqual(putRequests.map((request) => request.id), [remoteId, 78]);
   for (const request of putRequests) {
@@ -173,8 +204,8 @@ try {
     assert.equal(request.body.credentials.plan_type, "free");
     assert.equal(request.body.plan_type, "free");
     assert.equal(request.body.extra.plan_type, "free");
-    assert.equal(request.body.credentials.refresh_token, "mock-refresh");
-    assert.equal(request.body.credentials.access_token, accessToken);
+    assert.equal(request.body.credentials.refresh_token, "new-workspace-refresh");
+    assert.notEqual(request.body.credentials.access_token, accessToken);
     assert.equal(request.body.extra.workspace_id, personalId);
     assert.equal(request.body.extra.privacy_mode, "training_off");
     assert.equal(request.body.extra.codex_fingerprint_mode, "off");
@@ -203,7 +234,70 @@ try {
   assert.equal(putRequests[2].body.extra.privacy_mode, "training_off");
   assert.equal(putRequests[3].body.extra.privacy_mode, "training_off");
   assert.equal(batchRequests, 0, "workspace switching must update the existing record, not batch upload");
-  console.log("workspace Sub2API in-place sync smoke passed");
+  // Provider returns personal Free despite selecting Team: neither canonical nor pool changes.
+  const beforeMismatch = await fs.readFile(outputPath, "utf8"), beforePool = JSON.stringify(remoteAccounts);
+  await fs.writeFile(scenario, "mismatch");
+  const teamSwitch = await fetch(`http://127.0.0.1:${consolePort}/api/jobs/${jobId}/workspaces/switch`, {
+    method: "POST", headers, body: JSON.stringify({ workspaceId: organizationId }),
+  });
+  assert.equal(teamSwitch.status, 200, await teamSwitch.text());
+  const failed = await waitJob(j => j.status === "failed");
+  assert.match(failed.lastError, /WORKSPACE_OAUTH_MISMATCH/);
+  assert.equal(failed.workspaceOAuthPending.workspaceId, organizationId);
+  assert.equal(await fs.readFile(outputPath, "utf8"), beforeMismatch);
+  assert.equal(JSON.stringify(remoteAccounts), beforePool);
+  assert.equal(putRequests.length, 4);
+  let operationLogs;
+  for (const deadline = Date.now() + 5000; Date.now() < deadline;) {
+    operationLogs = await (await fetch(`http://127.0.0.1:${consolePort}/api/jobs/${jobId}/logs?view=protocol`, { headers })).json();
+    if (operationLogs.entries.find(e => e.type === "workspace_switch").status === "failed") break;
+    await delay(25);
+  }
+  assert.equal(operationLogs.entries.find(e => e.type === "workspace_switch").status, "failed");
+  // Reload the persisted failure and target, then use the normal authorization entry.
+  const stopped = new Promise(resolve => consoleProcess.once("exit", resolve));
+  consoleProcess.kill("SIGTERM");
+  await stopped;
+  const persisted = JSON.parse(await fs.readFile(metadataPath, "utf8"));
+  assert.equal(persisted.workspace_oauth_pending.workspaceId, organizationId);
+  consoleProcess = launchConsole();
+  captureLogs();
+  const restarted = await waitForJson(`http://127.0.0.1:${consolePort}/api/bootstrap`);
+  headers = { ...headers, "x-console-token": restarted.token };
+  const restored = await getJob();
+  assert.equal(restored.workspaceOAuthPending.workspaceId, organizationId);
+  assert.equal(restored.canDownload, false);
+  assert.equal(await fs.readFile(outputPath, "utf8"), beforeMismatch);
+  // The ordinary authorize entry must bypass the still-valid personal refresh token.
+  await fs.writeFile(scenario, "success");
+  const retry = await fetch(`http://127.0.0.1:${consolePort}/api/jobs/${jobId}/authorize`, { method: "POST", headers, body: "{}" });
+  assert.equal(retry.status, 200, await retry.text());
+  const repaired = await waitJob(j => j.status === "completed" && !j.workspaceOAuthPending && !j.poolRefreshAction);
+  assert.equal(repaired.planType, "self_serve_business_usage_based");
+  assert.equal(putRequests.length, 6);
+  assert.equal(batchRequests, 0);
+  const events = (await fs.readFile(trace, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(events.map(e => e.mode), ["full", "full", "full"]);
+  assert.equal(events[2].expectedWorkspaceId, organizationId);
+  assert.equal(remoteAccounts[0].credentials.chatgpt_account_id, organizationId);
+  assert.equal(remoteAccounts[1].credentials.chatgpt_account_id, organizationId);
+  // A later ordinary refresh stays in Team; a drifting response cannot undo the switch.
+  const refresh = () => fetch(`http://127.0.0.1:${consolePort}/api/jobs/${jobId}/authorize`, { method: "POST", headers, body: "{}" });
+  assert.equal((await refresh()).status, 200);
+  await waitJob(j => j.status === "completed" && !j.poolRefreshAction);
+  const afterRefresh = JSON.parse(await fs.readFile(outputPath, "utf8"));
+  assert.equal(afterRefresh.accounts[0].credentials.chatgpt_account_id, organizationId);
+  const stableOAuth = await fs.readFile(outputPath, "utf8"), stablePool = JSON.stringify(remoteAccounts);
+  await fs.writeFile(scenario, "mismatch");
+  assert.equal((await refresh()).status, 200);
+  const drift = await waitJob(j => j.status === "failed");
+  assert.equal(drift.workspaceOAuthPending.workspaceId, organizationId);
+  assert.equal(await fs.readFile(outputPath, "utf8"), stableOAuth);
+  assert.equal(JSON.stringify(remoteAccounts), stablePool);
+  const refreshEvents = (await fs.readFile(trace, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(refreshEvents.slice(3).map(e => e.mode), ["refresh", "refresh"]);
+  assert.equal((await fs.readdir(outputDir)).some(name => name.startsWith("workspace-oauth-")), false);
+  console.log("WORKSPACE_POOL_OAUTH_PASS pending blocks stale upload; new OAuth updates all existing rows; mismatch preserves canonical and pool; restart retains target; full retry repairs Team; subsequent refresh drift rejected; no duplicates or candidate leftovers");
 } catch (error) {
   error.message = `${error.message}\nConsole output:\n${logs}`;
   throw error;

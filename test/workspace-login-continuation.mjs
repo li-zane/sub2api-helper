@@ -21,11 +21,11 @@ const server=http.createServer(async(req,res)=>{
  if(url.pathname==='/api/auth/providers')return json({});
  if(url.pathname==='/api/auth/csrf'){res.setHeader('set-cookie','__Host-next-auth.csrf-token=fixture; Path=/');return json({csrfToken:'fixture'});}
  if(url.pathname==='/api/auth/signin/openai')return json({url:base+'/workspace'});
- if(url.pathname==='/workspace')return res.end(mode==='missing'?'<h1>No workspaces</h1>':html());
+ if(url.pathname==='/workspace')return res.end(['missing','oauth-missing','oauth-unverified'].includes(mode)?'<h1>No workspaces</h1>':html());
  if(url.pathname==='/oauth/authorize'){
   state=url.searchParams.get('state');callback=url.searchParams.get('redirect_uri')+'?code=fixture&state='+state;
   res.setHeader('set-cookie','oauth-context=original; Path=/');
-  if(mode==='oauth-direct')return redirect(base+'/workspace');
+  if(['oauth-direct','oauth-missing','oauth-unverified'].includes(mode))return redirect(base+'/workspace');
   return redirect(base+'/choose-an-account');
  }
  if(url.pathname==='/choose-an-account')return res.end('<input name="session_id" value="us_fixture_1234567890">');
@@ -54,10 +54,16 @@ try{
  assert.equal(calls.filter(x=>x==='POST /api/accounts/workspace/select').length,1);
  assert(!calls.some(x=>x.includes('password/verify')||x.includes('email-otp/validate')));
  console.log('WORKSPACE_WEB_PASS direct workspace completes actual selection');
- for(mode of ['oauth-workspace','oauth-direct','email-send','email-post','email-after-password','email-foreign','email-loop']){
+ for(mode of ['oauth-workspace','oauth-direct','oauth-missing','oauth-unverified','email-send','email-post','email-after-password','email-foreign','email-loop']){
   calls=[];let prompts=0;
   const options={authBase:base,codexAuthMode:'local',codexClientId:'fixture',codexRedirectUri:'http://127.0.0.1:1455/auth/callback',currentWorkspaceId:workspace.id,expectedEmail:'fixture@example.test',password:'fixture-password',
    rl:{question:async()=>{prompts++;return '123456';}}};
+  if(mode==='oauth-missing')options.verifiedWorkspaceId=workspace.id;
+  if(mode==='oauth-unverified'){
+   await assert.rejects(runCodexOauth(client(),options),/WORKSPACE_SELECTION_UNAVAILABLE/);
+   assert(!calls.includes('POST /api/accounts/workspace/select'));
+   console.log('WORKSPACE_UNVERIFIED_PASS absent workspace list requires live-verified target');continue;
+  }
   if(['email-foreign','email-loop'].includes(mode)){
    await assert.rejects(runCodexOauth(client(),options),mode==='email-foreign'?/CODEX_AUTH_ORIGIN_INVALID/:/CODEX_AUTH_VERIFICATION_INCOMPLETE/);
    assert.equal(calls.filter(x=>x.endsWith(' /api/accounts/email-otp/send')).length,mode==='email-foreign'?0:1);

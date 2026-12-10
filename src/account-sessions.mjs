@@ -1,7 +1,6 @@
 import { normalizeAccountWorkspaces, isAccountWorkspaceAvailable, accountWorkspaceAvailabilityLabel } from "./account-workspaces.mjs";
 export { normalizeAccountWorkspaces, isAccountWorkspaceAvailable, accountWorkspaceAvailabilityLabel } from "./account-workspaces.mjs";
 import { recordWorkspaceHistory } from "./credential-events.mjs";
-import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { isIP } from "node:net";
 import { CookieJar, ProtocolClient } from "./protocol-login.mjs";
@@ -137,37 +136,15 @@ export async function switchAccountWorkspace(job, workspaceId) {
   const targetId = normalizeIdentifier(workspaceId);
   if (!targetId) throw new Error("WORKSPACE_TARGET_INVALID: 工作空间 ID 无效");
   const listingResponse = await requestWithWebSession(job, "GET", "/accounts/check/v4-2023-04-27");
-  let bundle = null;
-  try { await fs.access(job.outputPath); bundle = await readOAuthBundle(job); }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
   const listing = normalizeAccountWorkspaces(listingResponse.data, listingResponse.session.web?.workspaceId);
   const target = listing.workspaces.find((workspace) => workspace.id === targetId);
   if (!target || !isAccountWorkspaceAvailable(target)) {
     throw new Error(`WORKSPACE_TARGET_UNAVAILABLE: ${accountWorkspaceAvailabilityLabel(target)}`);
   }
 
-  const account = Array.isArray(bundle?.data?.accounts) ? bundle.data.accounts[0] : null;
-  if (bundle) {
-    if (!account || typeof account !== "object") throw new Error("SESSION_CREDENTIALS_UNAVAILABLE: 授权文件缺少账号数据");
-    const credentials = account.credentials && typeof account.credentials === "object" ? account.credentials : {};
-    const extra = account.extra && typeof account.extra === "object" ? account.extra : {};
-    credentials.chatgpt_account_id = target.id;
-    credentials.account_id = target.id;
-    credentials.plan_type = target.planType || null;
-    account.credentials = credentials;
-    account.account_id = target.id;
-    account.extra = {
-      ...extra,
-      account_id: target.id,
-      chatgpt_account_id: target.id,
-      workspace_id: target.id,
-      workspace_name: target.name,
-      workspace_structure: target.structure,
-      plan_type: target.planType || null,
-    };
-    account.plan_type = target.planType || null;
-    await writeOAuthBundle(bundle);
-  }
+  // Selecting a Web workspace does not change the workspace bound to an
+  // already-issued Codex refresh token. Preserve that OAuth file until a fresh
+  // authorization produces tokens for this exact workspace.
   listingResponse.session.web = { ...listingResponse.session.web, workspaceId: target.id };
   await writeAccountWebSession(webSessionPathForJob(job), listingResponse.session);
   return {
@@ -486,12 +463,6 @@ async function readOAuthBundle(job) {
     authBase: String(process.env.AUTH_BASE || DEFAULT_AUTH_BASE).replace(/\/$/, ""),
     outputPath: job.outputPath,
   };
-}
-
-async function writeOAuthBundle(bundle) {
-  const tempPath = `${bundle.outputPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(tempPath, `${JSON.stringify(bundle.data, null, 2)}\n`, { mode: 0o600 });
-  await fs.rename(tempPath, bundle.outputPath);
 }
 
 function tokenExpiresAfter(token, seconds) {
