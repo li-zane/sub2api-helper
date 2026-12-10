@@ -55,6 +55,7 @@ export function createSmsBowerClient(options = {}) {
 
   async function setStatus(activationId, status) {
     const text = await request("setStatus", { id: activationId, status });
+    if (status === 8 && text === "ACCESS_CANCEL") return { refunded: true };
     if (["ACCESS_READY", "ACCESS_RETRY_GET", "ACCESS_ACTIVATION", "ACCESS_CANCEL"].includes(text)) return true;
     throw responseError(text, "更新号码状态失败");
   }
@@ -138,7 +139,7 @@ export function createSmsBowerClient(options = {}) {
 
     async getNumber(service, country, maxPrice = "", selectionMode = "country", options = {}) {
       if (selectionMode === "country" && isVirtualSmsPool({}, country)) throw new SmsBowerError("所选国家属于虚拟号码池，已直接排除，请更换非虚拟国家或选择不限国家", { code: "VIRTUAL_COUNTRY_EXCLUDED", terminal: true });
-      const offers = await loadOffers(service, country, maxPrice, selectionMode, options.excludedPools || []);
+      const offers = await loadOffers(service, country, maxPrice, options.allowCountryFallback ? "global" : selectionMode, options.excludedPools || []);
       for (const offer of offers) {
         try {
           const order = await purchaseNumber({ service, country: offer.country, maxPrice: offer.price, providerIds: offer.providerId });

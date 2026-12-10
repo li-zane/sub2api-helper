@@ -49,7 +49,7 @@ assert.equal((await client.getSms(order.requestId)).status, "waiting");
 assert.deepEqual(await client.getSms(order.requestId), { status: "received", code: "654321" });
 assert.equal(await client.markReady(order.requestId), true);
 assert.equal(await client.complete(order.requestId), true);
-assert.equal(await client.release(order.requestId), true);
+assert.deepEqual(await client.release(order.requestId), { refunded: true });
 assert.equal(requests[0].searchParams.get("api_key"), "test-api-key");
 assert.equal(requests[0].searchParams.get("service"), "dr");
 assert.equal(requests[0].searchParams.get("country"), "1001");

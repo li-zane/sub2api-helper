@@ -63,6 +63,7 @@ function normalizeAccountWorkspace(account, defaultAccountId) {
     structure: structure || "workspace",
     planType: normalizeUsageText(account.plan_type ?? account.planType) || null,
     role: normalizeUsageText(account.account_user_role ?? account.role) || null,
+    ownerEmail: publicText(account.owner_email ?? account.ownerEmail ?? account.owner?.email) || null,
     current: currentMarker === true || (currentMarker !== false && id === defaultAccountId),
     canAccess: rawCanAccess && availability.reason === "available",
     deactivated: rawDeactivated || availability.reason === "deactivated",

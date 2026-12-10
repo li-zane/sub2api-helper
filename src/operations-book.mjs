@@ -331,7 +331,8 @@ export class OperationsBook {
       .get(day);
     const cost = (kind) =>
       costs.find((c) => c.kind === kind) || { amount: 0, n: 0 };
-    const total = cost("account").amount + cost("ip").amount;
+    const sms = cost("sms").amount + cost("sms-refund").amount;
+    const total = cost("account").amount + sms + cost("ip").amount;
     const revenue =
       record?.sampled && (income.known > 0 || record.complete)
         ? (income.amount ?? 0)
@@ -347,7 +348,8 @@ export class OperationsBook {
       exists: !!record,
       sampled: record?.sampled || null,
       complete: record?.complete === 1,
-      accountCostCents: cost("account").amount,
+      accountCostCents: cost("account").amount + sms,
+      smsCostCents: sms,
       ipCostCents: cost("ip").amount,
       accountCount: cost("account").n,
       ipCount: cost("ip").n,

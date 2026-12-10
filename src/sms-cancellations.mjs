@@ -44,11 +44,19 @@ export class SmsCancellations {
       try {
         const client = this.clients.get(id) || await this.getClient(record.providerId);
         if (!client) throw new Error("接码平台配置待恢复");
-        try { await client.release(record.requestId); }
-        catch (error) { if (!["NO_ACTIVATION", "STATUS_CANCEL"].includes(error?.code)) throw error; }
+        let receipt;
+        try { receipt = await client.release(record.requestId); }
+        catch (error) {
+          if (error?.code === "STATUS_CANCEL") receipt = { refunded: true };
+          else if (error?.code === "NO_ACTIVATION") receipt = { unknown: true };
+          else if (record.providerId === "smsbower" && client.getSms) {
+            try { const state = await client.getSms(record.requestId); if (state.status !== "received") throw error; receipt = { charged: true }; }
+            catch (lookup) { if (lookup?.code === "STATUS_CANCEL") receipt = { refunded: true }; else if (lookup?.code === "NO_ACTIVATION") receipt = { unknown: true }; else throw lookup; }
+          } else throw error;
+        }
         this.records.delete(id);
         try { await this.save(); } catch (e) { this.records.set(id, record); throw e; }
-        this.clients.delete(id); this.onEvent(record, true);
+        this.clients.delete(id); this.onEvent(record, true, receipt);
       } catch (error) {
         record.nextAttemptAt = this.now() + this.retryMs;
         await this.save(); this.onEvent(record, false);

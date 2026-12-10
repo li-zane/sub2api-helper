@@ -10,6 +10,7 @@ import { createCredentialStore } from "../src/credential-store.mjs";
 const root = path.resolve(import.meta.dirname, "..");
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), "post-auth-recovery-"));
 const baseline = process.argv.includes("--baseline");
+const teamRecovery = process.argv.includes("--team-recovery");
 const late = ["enable-overload-detection", "enable-overload-cooldown", "check-model-fingerprint"];
 const actions = ["rotate-logout-reauthorize-upload", ...late];
 const fixtures = ["recovered", "mismatch", "paused", "not-authorized", "manual", "automatic"].map((name, i) => ({
@@ -87,7 +88,9 @@ try {
     if (i < 3 || i===5) await fs.writeFile(path.join(dir,"sub2api-import-oauth.json"), JSON.stringify({ type: "sub2api-data", accounts: [{ ...f.remote, credentials: { ...f.remote.credentials, ...([1,5].includes(i) ? {refresh_token:"fixture-not-synced"} : {}) } }] }));
     await fs.writeFile(path.join(dir,"job-meta.json"), JSON.stringify({ version: 1, email: f.email, status: [3,4].includes(i) ? "failed" : "completed", result_saved: i<3 || i===5, plan_type: "free", last_operation_type: "reauthorize", last_operation_at: "2026-11-20T22:00:00Z",
       ...(i===5 ? {last_auth_automated:true,last_auth_requirements:{password:true}} : {}),
-      auto_task_actions: actions, auto_task_status: "failed", auto_task_index: 0, auto_task_error: "重新授权未完成：fixture timeout", auto_task_fingerprint_run_id: `import-${i}` }));
+      auto_task_actions: teamRecovery && i === 0 ? ["authorize-codex", "upload"] : actions,
+      ...(teamRecovery && i === 0 ? { team_parent_job_id: "parent-fixture", team_workspace_id: "workspace-0", team_pool_upload_status: "pending" } : {}),
+      auto_task_status: "failed", auto_task_index: 0, auto_task_error: "重新授权未完成：fixture timeout", auto_task_fingerprint_run_id: `import-${i}` }));
   }
   const book=new OperationsBook(path.join(temp,"helper-operations.sqlite"));book.open();book.pause(fixtures[2].email,true);book.close();
   const store=createCredentialStore({windowsRoot:path.join(temp,"toSub2","credentials"),linuxRoot:path.join(temp,"credentials"),linuxKey:"ab".repeat(32)});
@@ -100,7 +103,15 @@ const accounts=${JSON.stringify([fixtures[4].remote,fixtures[5].remote])};
 await fs.writeFile(file,JSON.stringify({type:'sub2api-data',accounts:[accounts.find(a=>a.credentials.email===email)||accounts[0]]}));
 console.log('[ok] Saved sub2api import: '+file);`);
   await start(); await api("/api/sub2api/account-status?refresh=1");
-  if (baseline) {
+  if (teamRecovery) {
+    const first = await wait(async () => { const j = await job(0); return j.autoTaskStatus === "completed" && j.modelFingerprint.result?.source === "import" && j; });
+    assert.equal(first.teamPoolUploadStatus, "completed");
+    assert.equal(first.autoTaskError, null); assert.equal(first.overloadDetection.enabled, true); assert.equal(first.overloadAutoCooldown.enabled, true);
+    assert.equal(samples, 1); assert.equal(creates, 0); assert.equal(puts, 0);
+    assert.equal(await fs.readFile(trace, "utf8").catch(() => ""), "", "repairing old child status must not repeat authorization or rotation");
+    await stop(); await start(); await pause(500); assert.equal(samples, 1);
+    console.log("TEAM_CHILD_RECOVERY_PASS verified existing pool credentials; stale failure cleared; missing preset monitors enabled; no repeat login/rotation/upload/fingerprint after restart");
+  } else if (baseline) {
     await pause(1000); const j=await job(0);
     assert.equal(j.autoTaskStatus,"failed"); assert.equal(j.overloadDetection.enabled,false); assert.equal(j.overloadAutoCooldown.enabled,false); assert.equal(samples,0);
     console.log("POST_AUTH_BASELINE automation=failed detection=false cooldown=false importChecks=0");

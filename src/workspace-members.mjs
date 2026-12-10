@@ -54,8 +54,8 @@ export function normalizeWorkspaceSeats(data = {}, memberCount = 0, pendingCount
   })) };
 }
 
-export function workspaceMemberAutoActions(teamChild = false) {
-  return teamChild ? ["authorize-codex", "upload"] : [];
+export function workspaceMemberAutoActions(teamChild = false, configured = []) {
+  return teamChild ? [...new Set(["authorize-codex", "upload", ...configured])] : [];
 }
 
 export async function readWorkspaceMembers(job, workspaceId) {

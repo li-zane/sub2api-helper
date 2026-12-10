@@ -4,6 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { seedWebSession } from "./account-web-fixture.mjs";
+const teamChild = process.argv.includes("--team-child");
+const parentId = "a9999999-1111-4000-8000-000000000002";
 
 const root = path.resolve(import.meta.dirname, ".."), temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-upload-pipeline-"));
 const trace = path.join(temp, "pipeline.trace");
@@ -15,6 +18,13 @@ const json = (res, data, status = 200) => { res.writeHead(status, { "content-typ
 const official = http.createServer(async (req, res) => {
   for await (const _ of req) {}
   if (req.method === "POST" && req.url === "/backend-api/accounts/logout_all") { logouts++; await fs.appendFile(trace, "logout\n"); return json(res, { ok: !failedStage }, failedStage === "logout" ? 500 : 200); }
+  if (teamChild) {
+    const u = new URL(req.url, "http://fixture");
+    if (u.pathname.endsWith("/accounts/check/v4-2023-04-27")) return json(res, { accounts: [{ id: "team-fixture", name: "Fixture team", structure: "workspace", plan_type: "team", account_user_role: "account-owner" }] });
+    if (u.pathname.endsWith("/users")) return json(res, { items: [{ id: "owner", email: "owner@example.test", role: "account-owner" }], total: 1 });
+    if (u.pathname.endsWith("/invites")) return json(res, req.method === "GET" ? { items: [], total: 0 } : { errored_emails: [] });
+    if (u.pathname.endsWith("/subscriptions")) return json(res, { total_seats: 5, available_seats: 4 });
+  }
   return json(res, { error: "unexpected official fixture request" }, 404);
 });
 const pool = http.createServer(async (req, res) => {
@@ -48,22 +58,36 @@ async function listen(server) {
 }
 const officialUrl = `http://127.0.0.1:${await listen(official)}`, poolUrl = `http://127.0.0.1:${await listen(pool)}`;
 const listener = http.createServer(), port = await listen(listener); await new Promise(resolve => listener.close(resolve)); base = `http://127.0.0.1:${port}`;
-await fs.writeFile(path.join(temp, "task-settings.json"), JSON.stringify({ maxActiveJobs: 2, autoActions: { free: ["rotate-logout-reauthorize-upload", ...(deletedGroup ? ["enable-overload-detection", "enable-overload-cooldown"] : [])] } }));
+await fs.writeFile(path.join(temp, "task-settings.json"), JSON.stringify({ maxActiveJobs: 2, autoActions: { [teamChild ? "team" : "free"]: ["rotate-logout-reauthorize-upload", ...(deletedGroup || teamChild ? ["enable-overload-detection", "enable-overload-cooldown"] : [])] } }));
 await fs.writeFile(path.join(temp, "sub2api-settings.json"), JSON.stringify({ version: 2, config: { baseUrl: poolUrl, adminApiKey: "fixture-admin-key", groupIds: deletedGroup ? [1, 35] : [1] },
   profiles: [{ id: "default", name: "fixture", groupIds: deletedGroup ? [1, 35] : [1] }], activeProfileId: "default" }));
 const wait = async fn => { const end = Date.now() + 30000; while (Date.now() < end) { const result = await fn().catch(() => null); if (result) return result; if (child?.exitCode !== null && child?.exitCode !== undefined) throw Error("helper exited\n" + output); await pause(40); } throw Error("pipeline fixture timeout\n" + output + "\n" + JSON.stringify((await api("/api/jobs")).data.jobs.map(({status,prompt,autoTaskError,autoTaskActions})=>({status,prompt,autoTaskError,autoTaskActions}))) + "\n" + await fs.readFile(trace,"utf8").catch(()=>"")); };
 async function api(route, body) { const r = await fetch(base + route, { headers, ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) }); return { status: r.status, data: await r.json() }; }
 try {
+  if (teamChild) {
+    const directory = path.join(temp, parentId); await fs.mkdir(directory);
+    const output = path.join(directory, "sub2api-import-oauth.json");
+    await fs.writeFile(output, JSON.stringify({ accounts: [{ credentials: { email: "owner@example.test", access_token: "fixture", refresh_token: "fixture", chatgpt_account_id: "team-fixture", plan_type: "team" } }] }));
+    await fs.writeFile(path.join(directory, "job-meta.json"), JSON.stringify({ email: "owner@example.test", status: "completed", result_saved: true, plan_type: "team", team_owner_workspace_ids: ["team-fixture"] }));
+    await seedWebSession(output);
+  }
   child = spawn(process.execPath, [process.env.UPLOAD_PIPELINE_TEST_SERVER || "src/console-server.mjs", "--host", "127.0.0.1", "--port", String(port)], { cwd: root, windowsHide: true,
     env: { ...process.env, NODE_ENV: "test", ONBOARDING_OUTPUT_ROOT: temp, ONBOARDING_PROTOCOL_SCRIPT: path.join(root, "test/mock-upload-pipeline-protocol.mjs"),
-      PIPELINE_FAIL_ROTATION: failedStage === "rotation" ? "1" : "0", PIPELINE_TRACE: trace, LOCALAPPDATA: temp, TOSUB2_MAC_CREDENTIAL_ROOT: path.join(temp, "credentials"), TOSUB2_LINUX_CREDENTIAL_ROOT: path.join(temp, "credentials"),
+      PIPELINE_PLAN_TYPE: teamChild ? "team" : "free", PIPELINE_FAIL_ROTATION: failedStage === "rotation" ? "1" : "0", PIPELINE_TRACE: trace, LOCALAPPDATA: temp, TOSUB2_MAC_CREDENTIAL_ROOT: path.join(temp, "credentials"), TOSUB2_LINUX_CREDENTIAL_ROOT: path.join(temp, "credentials"),
       TOSUB2_CREDENTIAL_KEY: "ab".repeat(32), SUB2API_MONITOR_ENABLED: "0", TOSUB2_SESSION_NATIVE_HTTP: "1", CHATGPT_BASE: officialUrl, AUTH_BASE: officialUrl },
     stdio: ["ignore", "pipe", "pipe"] });
   child.stdout.on("data", data => { output += data; }); child.stderr.on("data", data => { output += data; });
   const b = await wait(async () => { const r = await fetch(base + "/api/bootstrap"); return r.ok ? r.json() : null; });
   headers = { "x-console-token": b.token, "content-type": "application/json" };
-  const started = await api("/api/jobs", { email: "pipeline@example.test", password: "Fixture-Pass-123!", totpSecret: "JBSWY3DPEHPK3PXP" });
-  assert.equal(started.status, 201); const id = started.data.job.id;
+  let id;
+  if (teamChild) {
+    const accepted = await api(`/api/jobs/${parentId}/workspaces/invite`, { workspaceId: "team-fixture", mode: "quick", text: "pipeline@example.test----Fixture-Pass-123!----JBSWY3DPEHPK3PXP" });
+    assert.equal(accepted.status, 202);
+    id = await wait(async () => (await api("/api/jobs")).data.jobs.find(j => j.email === "pipeline@example.test")?.id);
+  } else {
+    const started = await api("/api/jobs", { email: "pipeline@example.test", password: "Fixture-Pass-123!", totpSecret: "JBSWY3DPEHPK3PXP" });
+    assert.equal(started.status, 201); id = started.data.job.id;
+  }
   const job = async () => (await api("/api/jobs")).data.jobs.find(job => job.id === id);
   if (failedStage) {
     await wait(async () => (await job())?.autoTaskStatus === "failed");
@@ -90,11 +114,16 @@ try {
     held(); held = null;
     await wait(async () => (await job())?.autoTaskStatus === "completed");
     const final = await job(); assert.equal(final.poolRefreshAction, null); assert.equal(final.poolRefreshError, null);
-    if (deletedGroup) {
+    if (deletedGroup || teamChild) {
       assert.deepEqual(rows[0].group_ids, [1], 'deleted group reached account creation');
       assert.equal(final.overloadDetection.enabled, true, 'deleted group prevented the later overload action');
       assert.equal(final.overloadAutoCooldown.enabled, true, 'deleted group prevented the later cooldown action');
       console.log('DELETED_GROUP_PIPELINE_PASS upload=true overload_detection=true auto_cooldown=true');
+    }
+    if (teamChild) {
+      assert.equal(final.teamOwnerEmail, "owner@example.test");
+      assert.equal(final.teamPoolUploadStatus, "completed");
+      console.log("TEAM_CHILD_PRESET_PASS invited child executes team rotation/upload/detection/cooldown; owner email retained; one pool row");
     }
     assert.equal(creates, 1); assert.equal(rows.length, 1);
     const logs = (await api(`/api/jobs/${id}/logs?view=protocol`)).data;

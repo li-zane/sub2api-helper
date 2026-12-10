@@ -2725,7 +2725,7 @@ function App() {
                             {smsOptionsLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
                             {smsOptionsLoading ? "查询中" : "查询价格"}
                           </button>
-                          <small className="sms-price-note">报价单位 USD，国家汇总价仅供参考，已排除虚拟号码。按手填价格上限内 Gold → Silver → Bronze 取号，同等级优先低价；指定国家模式不跨国；不限国家模式在所有国家内寻找。均不加价。查询不改预算，保存后生效。</small>
+                          <small className="sms-price-note">报价单位 USD，国家汇总价仅供参考，已排除虚拟号码。按手填价格上限内 Gold → Silver → Bronze 取号，同等级优先低价；未开启跨国选号时，指定国家模式仅选本国；不限国家模式在所有国家内寻找。均不加价。查询不改预算，保存后生效。</small>
                         </div>
                       ) : field.type === "textarea" ? (
                         <textarea
@@ -2756,7 +2756,7 @@ function App() {
                     </Field>;
                   })}
                 </div>
-                {draftSmsProvider.definition.inventoryEndpoint && <SmsNumberEstimate token={token} endpoint={draftSmsProvider.definition.inventoryEndpoint} config={draftSmsProvider.config} disabled={smsSettingsSaving} />}
+                {draftSmsProvider.definition.inventoryEndpoint && <SmsNumberEstimate token={token} endpoint={draftSmsProvider.definition.inventoryEndpoint} config={smsSettingsDraft.allowCountryFallback ? { ...draftSmsProvider.config, selectionMode: 'global' } : draftSmsProvider.config} disabled={smsSettingsSaving} />}
               </div>
             )}
 
@@ -2777,6 +2777,17 @@ function App() {
               <input type="number" min="1" max="10" step="1" required aria-label="单个号池失败排除阈值" aria-describedby="sms-pool-failure-help" value={smsSettingsDraft.maxFailuresPerPool ?? 2} disabled={smsSettingsSaving}
                 onChange={event => setSmsSettingsDraft(current => ({ ...current, maxFailuresPerPool: event.target.value === "" ? "" : Number(event.target.value) }))} />
               <small id="sms-pool-failure-help">同次授权，国家＋供应商累计拒绝达阈值即排除。虚拟号码直接排除；VoIP 禁用立即排除。总取号上限仍有效。</small>
+            </label>}
+            <label className="settings-field">
+              <span>接码美元兑人民币汇率</span>
+              <input type="number" aria-label="接码美元兑人民币汇率" min="0.000001" max="1000" step="0.000001" required value={smsSettingsDraft.usdCnyRate ?? 7.2} disabled={smsSettingsSaving}
+                onChange={event => setSmsSettingsDraft(current => ({ ...current, usdCnyRate: event.target.value }))} />
+              <small>1 USD 折合人民币；初始参考值 7.2，可按实际充值成本调整。每笔订单保存当时汇率，已记账成本不随新汇率变化。</small>
+            </label>
+            {draftSmsProvider.id === "smsbower" && <label className="proxy-fallback-option">
+              <input type="checkbox" checked={smsSettingsDraft.allowCountryFallback === true} disabled={smsSettingsSaving}
+                onChange={event => setSmsSettingsDraft(current => ({ ...current, allowCountryFallback: event.target.checked }))} />
+              允许预算内切换其他非虚拟国家
             </label>}
             {smsSettingsError && <div className="dialog-error" role="alert"><CircleAlert size={15} />{smsSettingsError}</div>}
             <div className="dialog-footer">
@@ -3467,11 +3478,12 @@ function AccountCostDialog({ token, job, onClose, onSaved }) {
         <div className="cost-account"><span>账号</span><CopyableAccount email={job.email}><span>{job.email}</span><Copy size={13} aria-hidden="true" /></CopyableAccount></div>
         <label className="batch-label" htmlFor="account-cost-cny">账号成本（人民币）</label>
         <div className="cost-input-wrap"><span aria-hidden="true">¥</span>
-          <input id="account-cost-cny" aria-describedby="account-cost-help" type="number" min="0" max="1000000000" step="0.01" required autoFocus
+          <input id="account-cost-cny" aria-describedby="account-cost-help" type="number" min={job.smsFixedCostCny || 0} max="1000000000" step="0.01" required autoFocus
             value={cost} onFocus={event => event.target.select()} onChange={event => setCost(event.target.value)} disabled={saving} />
           <small aria-hidden="true">CNY</small>
         </div>
         <small className="account-cost-help" id="account-cost-help">最多两位小数，零成本填 0。利润按 U × 号池价格倍率 − 账号成本计算。</small>
+        {job.smsFixedCostCny > 0 && <p className="account-cost-help">其中固定接码成本 ¥{job.smsFixedCostCny.toFixed(2)}，已计入总成本，不可手动扣除；平台确认退款后自动冲回。</p>}
         {error && <div className="dialog-error" role="alert">{error}</div>}
       </div>
       <div className="dialog-footer"><button type="button" className="cancel-button" disabled={saving} onClick={onClose}>取消</button>
@@ -5254,6 +5266,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
                   <span className="workspace-item-main">
                     <span className="workspace-item-heading">
                       <strong className="workspace-item-title" title={displayName}>{displayName}</strong>
+                      {workspace.ownerEmail && <span className="workspace-owner-email">所有者：{workspace.ownerEmail}</span>}
                       <span className="workspace-item-badges">
                         <span className={`workspace-badge structure ${isPersonal ? "personal" : "organization"}`}>
                           {isPersonal ? "个人" : "组织"}
@@ -6508,7 +6521,7 @@ function withSmsProviderDefaults(definitions, settings) {
   const selectedProviderId = definitions.some((provider) => provider.id === settings?.selectedProviderId)
     ? settings.selectedProviderId
     : definitions[0]?.id || settings?.selectedProviderId || "luban";
-  return { selectedProviderId, configs, autoAcquire: settings?.autoAcquire === true, maxAutoNumbers: settings?.maxAutoNumbers ?? 3, maxFailuresPerPool: settings?.maxFailuresPerPool ?? 2 };
+  return { selectedProviderId, configs, autoAcquire: settings?.autoAcquire === true, maxAutoNumbers: settings?.maxAutoNumbers ?? 3, maxFailuresPerPool: settings?.maxFailuresPerPool ?? 2, usdCnyRate: settings?.usdCnyRate ?? 7.2, allowCountryFallback: settings?.allowCountryFallback !== false };
 }
 
 function resolveSmsProvider(definitions, settings) {

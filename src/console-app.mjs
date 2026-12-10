@@ -24,7 +24,7 @@ import { recordAcceptedPhone, phoneOrderDetails } from "./credential-events.mjs"
 import { normalizeSecurityState, mergeSecurityState, publicSecurityState } from "./account-security.mjs";
 import { PoolUploadLocks, uniquePoolUploadAccounts } from "./pool-upload-lock.mjs";
 import { PoolUploadIntents } from "./pool-upload-intents.mjs";
-import { workspaceOwnerFields } from "../shared/workspace-role.mjs";
+import { workspaceOwnerFields, isWorkspaceOwner } from "../shared/workspace-role.mjs";
 import { readWorkspaceMembers, inviteWorkspaceMember, removeWorkspaceMember, workspaceMemberAutoActions } from "./workspace-members.mjs";
 import { poolCreateAccount, poolBatchResult } from "./pool-batch-result.mjs";
 import { Sub2ApiGroupReferences, isMissingPoolGroup } from "./sub2api-group-references.mjs";
@@ -61,6 +61,8 @@ import { accountRateLimit } from "./account-rate-limit.mjs";
 import { assertWorkspaceOAuthIdentity } from "./workspace-oauth-identity.mjs";
 import { usageRestricted } from "../web/src/codex-eligibility.mjs";
 import { smsOrderLog } from "./sms-order-cost.mjs";
+import { SmsExpenses } from "./sms-expenses.mjs";
+import { WorkspaceInvitations } from "./workspace-invitations.mjs";
 import { SmsCancellations } from "./sms-cancellations.mjs";
 import { createProjectUpdates } from "./project-updates.mjs";
 import { OperationsBook, beijingDay, cents } from "./operations-book.mjs";
@@ -359,15 +361,39 @@ export function createConsoleApp(options = {}) {
       const config = smsProviderSettingsState.settings.configs[providerId];
       return config ? createSmsProvider(providerId, config, { lubanApiBase: process.env.LUBAN_SMS_API_BASE, smsBowerApiBase: process.env.SMSBOWER_API_BASE, smsBowerCatalogBase: process.env.SMSBOWER_CATALOG_BASE, acquireCustomSmsEntry }) : null;
     },
-    onEvent: (record, success) => {
+    onEvent: (record, success, receipt) => {
+      if (success && receipt?.refunded) smsExpenses.settle(record.providerId, record.requestId, "refunded");
+      if (success && receipt?.charged) smsExpenses.settle(record.providerId, record.requestId, "charged");
+      const current = jobs.get(record.jobId);
+      if (success && current?.smsAwaitingCancellation && smsCancellations.count(record.jobId) === 0) {
+        current.smsAwaitingCancellation = false; current.smsAutoStopped = false;
+        setImmediate(() => maybeAcquireAutomaticSms(current));
+      }
       const job = jobs.get(record.jobId);
-      if (job && !job.deleted) { appendJobLog(job, success ? `[sms] 订单 ${JSON.stringify(record.requestId)} 已取消。\n` : `[sms] 订单 ${JSON.stringify(record.requestId)} 取消待重试，记录已保留。\n`); touch(job); }
+      if (job && !job.deleted) { appendJobLog(job, success ? `[sms] 订单 ${JSON.stringify(record.requestId)} ${receipt?.charged ? "已收码扣费，取消流程已收尾" : receipt?.refunded ? "已取消并退款" : "已结束（平台未确认退款）"}。\n` : `[sms] 订单 ${JSON.stringify(record.requestId)} 取消待重试，记录已保留。\n`); touch(job); }
     },
   });
   const automationBlockWrites = new Map();
   const automationBlockRunning = new Set();
   const customSmsPoolPositions = new Map();
   const emailJobLocks = new Map();
+  const smsCostWrites = new Map();
+  const smsExpenses = new SmsExpenses(book, email => queueSmsCostSync(email));
+  const sharedSmsPools = new Map();
+  const workspaceInvitations = new WorkspaceInvitations({
+    directory: path.join(OUTPUT_ROOT, "workspace-invitations"), execute: runWorkspaceInvitation,
+    onChange: async task => {
+      const parent = jobs.get(task.jobId);
+      if (!parent || parent.deleted) return;
+      parent.workspaceInvitation = task; touch(parent); await saveJobMetadata(parent);
+      if (["completed", "partial", "failed"].includes(task.status)) {
+        const content = `[workspace-members] 空间 ${task.workspaceName || task.workspaceId}；邀请 ${task.invited}/${task.total}；快捷导入 ${task.imported}。${task.error || ""}\n${task.results.map(r => `${r.email}：${r.error || (r.imported ? "已导入，继续执行 team 预设" : r.status || "已邀请")}`).join("\n")}\n`;
+        appendAccountLogResult(parent, "workspace_invite", task.status === "completed" ? "completed" : "failed", task.finishedAt, content);
+        await recordCredentialHistory(path.dirname(parent.outputPath), { type: "workspace_members", stage: task.status,
+          email: parent.email, after: { workspaceId: task.workspaceId, workspaceName: task.workspaceName, ownerEmail: task.ownerEmail, results: task.results } }, { key: `workspace-invite:${task.id}` });
+      }
+    },
+  });
   let outputSyncPromise = null;
   let lastOutputSyncAt = 0;
   const dispatchPaused = options.releaseDispatchPaused || releaseDispatchPaused;
@@ -935,7 +961,7 @@ export function createConsoleApp(options = {}) {
 
     if (req.method === "GET" && requestUrl.pathname === "/api/release-drain") {
       const busyJobs = [...jobs.values()].filter(j => !j.deleted && (isActive(j.status) || j.autoTaskStatus === "running")).length;
-      const busyWorkers = chatStore.work.size + Number(Boolean(financeWork)) + Number(iproyal.status().running) + admittedWrites + emailJobLocks.size + activeWebSessionChecks + manualWebSessionCheckOperations.size
+      const busyWorkers = workspaceInvitations.running.size + smsCostWrites.size + chatStore.work.size + Number(Boolean(financeWork)) + Number(iproyal.status().running) + admittedWrites + emailJobLocks.size + activeWebSessionChecks + manualWebSessionCheckOperations.size
         + sessionResetStarts.size + poolRefreshOperations.size + sub2ApiAutoRepairPromises.size + accountSecurityChecks.size
         + modelFingerprint.inFlight.size + modelFingerprint.runningTasks.size + accountDataSyncOperations.size + Number(Boolean(proxyRotation.running)) + proxyDiagnostics.pending.size
         + [cliRuntimeUpdates.running, webSessionMonitor.running, modelFingerprint.ticking, overloadMonitor.running, overloadCooldown.running, degradationCooldown.running, sub2ApiMonitorPromise].filter(Boolean).length;
@@ -1763,14 +1789,16 @@ export function createConsoleApp(options = {}) {
       await withEmailJobLock(job.email, async () => {
         if (jobs.get(job.id) !== job || job.deleted) throw httpError(404, "Login flow not found");
         const matching = [...jobs.values()].filter(item => item.email.toLowerCase() === job.email.toLowerCase());
-        const before = matching.map(item => ({ item, cost: item.accountCostCny, at: item.accountCostUpdatedAt }));
+        const fixedCost = smsExpenses.total(job.email);
+        if (Math.round(cost * 100) < Math.round(fixedCost * 100)) throw httpError(400, `账号总成本不能低于固定接码成本 ¥${fixedCost.toFixed(2)}`);
+        const before = matching.map(item => ({ item, cost: item.accountCostCny, base: item.accountBaseCostCny, at: item.accountCostUpdatedAt }));
         const at = new Date(Math.max(Date.now(), ...matching.map(item => (Date.parse(item.accountCostUpdatedAt) || 0) + 1))).toISOString();
         try {
-          for (const item of matching) { item.accountCostCny = cost; item.accountCostUpdatedAt = at; }
+          for (const item of matching) { item.accountCostCny = cost; item.accountBaseCostCny = (Math.round(cost * 100) - Math.round(fixedCost * 100)) / 100; item.accountCostUpdatedAt = at; }
           await Promise.all(matching.map(saveJobMetadata));
-          const entry=matching.find(j=>j.resultSaved || getSub2ApiAccountStatusForJob(j).inPool);if(entry)book.expense("account",entry.email.toLowerCase(),entry.createdAt,cents(cost));
+          const entry=matching.find(j=>j.resultSaved || getSub2ApiAccountStatusForJob(j).inPool);if(entry)book.expense("account",entry.email.toLowerCase(),entry.createdAt,cents(entry.accountBaseCostCny ?? cost));
         } catch (error) {
-          for (const old of before) { old.item.accountCostCny = old.cost; old.item.accountCostUpdatedAt = old.at; }
+          for (const old of before) { old.item.accountCostCny = old.cost; old.item.accountBaseCostCny = old.base; old.item.accountCostUpdatedAt = old.at; }
           await Promise.allSettled(matching.map(saveJobMetadata));
           throw error;
         }
@@ -2106,7 +2134,10 @@ export function createConsoleApp(options = {}) {
         const workspaces = await listAccountWorkspaces(job);
         Object.assign(job, workspaceOwnerFields(workspaces.workspaces));
         await saveJobMetadata(job);
-        sendJson(res, 200, { workspaces, job: publicJob(job) });
+      const ownerBySpace = new Map([...jobs.values()].flatMap(j => (j.teamOwnerWorkspaceIds || []).map(id => [id, j.email])));
+      workspaces.workspaces = workspaces.workspaces.map(w => ({ ...w, ownerEmail: w.ownerEmail
+        || (w.id === job.teamWorkspaceId ? job.teamOwnerEmail : null) || ownerBySpace.get(w.id) || null }));
+      sendJson(res, 200, { job: publicJob(job), workspaces });
       } catch (error) {
         throw sessionApiError(error, job);
       }
@@ -2127,46 +2158,15 @@ export function createConsoleApp(options = {}) {
       if (!entries.length || entries.length > 50) throw httpError(400, "一次请输入 1 至 50 个成员");
       if (entries.some(e => !isEmail(e.email) || e.email.toLowerCase() === job.email.toLowerCase())) throw httpError(400, "请填写其他成员的有效邮箱");
       if (body.mode === "quick" && entries.some(e => !e.password && !e.totpSecret)) throw httpError(400, "快捷导入请填写完整账号凭据；只有邮箱时请选择仅填邮箱");
-      let results;
-      try {
-        results = await withEmailJobLock(job.email, async () => {
-          if (isActive(job.status)) throw httpError(409, "请等待当前账号操作完成");
-          await refreshJobProxyBinding(job);
-          const snapshot = await readWorkspaceMembers(job, body.workspaceId);
-          const existing = new Map([...snapshot.members, ...snapshot.invites].map(m => [m.email.toLowerCase(), m]));
-          const needed = entries.filter(e => !existing.has(e.email.toLowerCase())).length;
-          if (needed && snapshot.seats.available === null) throw httpError(409, "席位信息未就绪，请刷新后重试");
-          if (needed > snapshot.seats.available) throw httpError(409, `当前可用席位 ${snapshot.seats.available}，本次需要 ${needed} 个席位`);
-          const outcomes = [];
-          for (const entry of entries) {
-            try {
-              const current = existing.get(entry.email.toLowerCase());
-              if (!current) await inviteWorkspaceMember(job, body.workspaceId, entry.email);
-              outcomes.push({ email: entry.email, invited: true, status: current ? current.pending ? "already_invited" : "already_member" : "invited" });
-            } catch { outcomes.push({ email: entry.email, invited: false, error: "邀请失败，请检查席位与邮箱后重试" }); }
-          }
-          return outcomes;
-        });
-      } catch (error) { throw sessionApiError(error, job); }
-      // Release the parent lock before taking child locks. Existing accounts and
-      // their running workflows keep their credentials; imports are deduplicated.
-      if (body.mode === "quick") for (let index = 0; index < entries.length; index++) {
-        const result = results[index];
-        if (!result.invited) continue;
-        const entry = entries[index];
-        try {
-          const child = await withEmailJobLock(entry.email, async () => {
-            const existing = findJobByEmail(entry.email);
-            if (existing) return existing;
-            const assigned = consoleSettings.current.accountProxyMode === "sub2api" ? (await assignSub2ApiProxies([entry])).get(entry.email.toLowerCase()) : null;
-            return startJob(entry.email, { ...entry, assignedProxyId: assigned?.id, teamParentJobId: job.id, teamWorkspaceId: body.workspaceId, autoTaskEligible: true, teamPoolUploadStatus: "pending" }, effectiveAccountProxyUrl(assigned?.url, consoleSettings.current.globalProxyUrl));
-          });
-          result.imported = true; result.jobId = child.id;
-        } catch { result.imported = false; result.error = "邀请已发送，账号入池失败；可用相同凭据重试快捷导入"; }
-      }
-      appendJobLog(job, `[workspace-members] 成员邀请 ${results.filter(r => r.invited).length}/${results.length}；快捷入池 ${results.filter(r => r.imported).length}。\n`);
-      sendJson(res, 200, { results, invited: results.filter(r => r.invited).length, imported: results.filter(r => r.imported).length });
+      const task = await withEmailJobLock(job.email, async () => {
+        if (isActive(job.status)) throw httpError(409, "请等待当前账号操作完成");
+        return workspaceInvitations.submit({ jobId: job.id, workspaceId: body.workspaceId, mode: body.mode, entries });
+      });
+      sendJson(res, 202, { task, job: publicJob(job) });
       return;
+    }
+    if (req.method === "GET" && action === "workspaces/invite") {
+      sendJson(res, 200, { task: workspaceInvitations.latest(job.id) }); return;
     }
     if (req.method === "POST" && action === "workspaces/remove-member") {
       const body = await readJson(req);
@@ -2531,6 +2531,7 @@ export function createConsoleApp(options = {}) {
       loginMode,
       teamParentJobId: credentials.teamParentJobId || null,
       teamWorkspaceId: credentials.teamWorkspaceId || null,
+      teamOwnerEmail: credentials.teamOwnerEmail || null,
       password,
       totpSecret,
       autoTaskEligible: credentials.autoTaskEligible === true,
@@ -2900,8 +2901,9 @@ export function createConsoleApp(options = {}) {
         TOSUB2_CLI_PROFILE_ROOT: path.join(OUTPUT_ROOT, "codex-cli-profiles"),
         TOSUB2_CLI_PROFILE_EMAIL: job.email,
         TOSUB2_WEB_SESSION_PATH: mode === "web_login" ? webLoginCandidatePath(job) : webSessionPathForJob(job),
-        TOSUB2_EXPECTED_WORKSPACE_ID: job.workspaceOAuthTarget?.workspaceId || "",
-        TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE: job.workspaceOAuthTarget?.planType || "",
+        TOSUB2_EXPECTED_WORKSPACE_ID: job.workspaceOAuthTarget?.workspaceId || job.teamWorkspaceId || "",
+        TOSUB2_INVITED_WORKSPACE_ID: job.teamWorkspaceId || "",
+        TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE: job.workspaceOAuthTarget?.planType || (job.teamWorkspaceId ? "team" : ""),
         TOSUB2_CREDENTIAL_HISTORY_ROOT: path.dirname(job.outputPath),
         TOSUB2_LOGIN_RUN_ID: runId,
         CHATGPT_TOTP_SECRET: job.totpSecret || "",
@@ -3119,6 +3121,7 @@ export function createConsoleApp(options = {}) {
       await webSessionMonitor.repairFinished(job.email, { success: true, webOnly: true });
       await finishSub2ApiAutoRepairSuccess(job);
       if (job.poolRefreshAction) await synchronizePoolRefresh(job);
+      await recoverTeamTaskActions(job);
       await queueConfiguredTaskActions(job);
       if (job.teamParentJobId && !job.autoTaskActions?.includes("upload")) void uploadTeamChildToPool(job);
       scheduleQueuedJobs();
@@ -3645,6 +3648,8 @@ export function createConsoleApp(options = {}) {
     job.teamOwnerWorkspaceIds = Array.isArray(metadata.team_owner_workspace_ids) ? metadata.team_owner_workspace_ids.filter(id => typeof id === "string").slice(0, 100) : [];
     job.teamParentJobId = metadata.team_parent_job_id || null;
     job.teamWorkspaceId = metadata.team_workspace_id || null;
+    job.teamOwnerEmail = metadata.team_owner_email || null;
+    job.workspaceInvitation = metadata.workspace_invitation || null;
     job.teamPoolUploadStatus = ["running", "pending", "completed", "failed"].includes(metadata.team_pool_upload_status)
       ? metadata.team_pool_upload_status === "running" ? "pending" : metadata.team_pool_upload_status : null;
     job.teamPoolUploadError = metadata.team_pool_upload_error || null;
@@ -5142,6 +5147,7 @@ export function createConsoleApp(options = {}) {
 
   function friendlyPhoneOtpError(message) {
     const text = String(message || "");
+    if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return "该手机号已关联停用账号，请更换手机号";
     if (/phone_recently_used|phone number was recently used/i.test(text)) {
       return "该手机号近期已被使用，已停止重复提交，请更换手机号";
     }
@@ -5157,11 +5163,80 @@ export function createConsoleApp(options = {}) {
 
   function shouldReplaceRejectedPhone(message) {
     const text = String(message || "");
+    if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return true;
     // Upstream sometimes uses HTTP 429 for an explicitly number-scoped refusal.
     if (/voip_phone_disallowed|phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use/i.test(text)) return true;
     // Account/session/global throttling is not repaired by buying another number.
     if (/HTTP 429|rate.?limit|too many|account_(?:deactivated|suspended)|invalid_auth|session.*expired/i.test(text)) return false;
     return /suspicious behavior from phone numbers|phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use|phone.*already.*used|phone.*unsupported|invalid phone|unsupported.*phone/i.test(text);
+  }
+
+  function smsPoolScope(key, service) { return crypto.createHash("sha256").update(`${key || ""}\0${String(service).toLowerCase()}`).digest("hex"); }
+
+  function queueSmsCostSync(email) {
+    const previous = smsCostWrites.get(email) || Promise.resolve();
+    const work = previous.catch(() => {}).then(() => withEmailJobLock(email, () => syncSmsCost(email)))
+      .catch(error => { const job = findJobByEmail(email); if (job) appendJobLog(job, `[sms-cost] 成本同步待重试：${error.message}\n`); })
+      .finally(() => { if (smsCostWrites.get(email) === work) smsCostWrites.delete(email); });
+    smsCostWrites.set(email, work);
+  }
+  async function syncSmsCost(email) {
+    const fixed = Math.round(smsExpenses.total(email) * 100);
+    for (const job of jobs.forAccount(email)) {
+      const base = restoredAccountCost(job.accountBaseCostCny ?? job.accountCostCny);
+      const total = (Math.round(base * 100) + fixed) / 100;
+      const remark = smsExpenses.remark(email, job.remark || "");
+      const changed = total !== job.accountCostCny || remark !== job.remark;
+      job.accountBaseCostCny = base;
+      if (!changed) continue;
+      job.accountCostCny = total; job.accountCostUpdatedAt = new Date().toISOString();
+      if (remark !== job.remark) { job.remark = remark; job.remarkRevision = crypto.randomUUID(); job.remarkSyncPending = true; job.remarkTagsOnly = false; }
+      touch(job); await saveJobMetadata(job);
+    }
+  }
+
+  async function runWorkspaceInvitation(task, persist) {
+    const job = jobs.get(task.jobId);
+    if (!job || job.deleted) throw Error("母号记录已删除");
+    await withEmailJobLock(job.email, async () => {
+      assertAccountWebActionsAllowed(job);
+      if (isActive(job.status)) throw httpError(409, "母号正在执行其他操作，请重试后台邀请任务");
+      await refreshJobProxyBinding(job);
+      const snapshot = await readWorkspaceMembers(job, task.workspaceId);
+      task.ownerEmail = snapshot.members.find(m => isWorkspaceOwner({ ...m, structure: "workspace" }))?.email || (isWorkspaceOwner(snapshot.workspace) ? job.loginEmail : null);
+      task.workspaceName = snapshot.workspace.name;
+      const existing = new Map([...snapshot.members, ...snapshot.invites].map(m => [m.email.toLowerCase(), m]));
+      const needed = task.entries.filter(e => !existing.has(e.email.toLowerCase()) && !task.results.some(r => r.email === e.email && r.invited)).length;
+      if (needed && snapshot.seats.available === null) throw Error("席位信息未就绪，请刷新后重试");
+      if (needed > snapshot.seats.available) throw Error(`当前可用席位 ${snapshot.seats.available}，本次需要 ${needed} 个席位`);
+      for (const entry of task.entries) {
+        if (workspaceInvitations.stopped) return;
+        if (task.results.some(r => r.email === entry.email && r.invited)) continue;
+        let outcome;
+        try {
+          const current = existing.get(entry.email.toLowerCase());
+          if (!current) await inviteWorkspaceMember(job, task.workspaceId, entry.email);
+          outcome = { email: entry.email, invited: true, status: current ? current.pending ? "already_invited" : "already_member" : "invited" };
+        } catch (error) { outcome = { email: entry.email, invited: false, error: sessionApiError(error, job).message }; }
+        task.results = [...task.results.filter(r => r.email !== entry.email), outcome]; await persist();
+      }
+    });
+    if (task.mode === "quick") for (const entry of task.entries) {
+      if (workspaceInvitations.stopped) return;
+      const result = task.results.find(r => r.email === entry.email);
+      if (!result?.invited || result.imported) continue;
+      try {
+        const child = await withEmailJobLock(entry.email, async () => {
+          const existing = findJobByEmail(entry.email);
+          if (existing) return existing;
+          const assigned = consoleSettings.current.accountProxyMode === "sub2api" ? (await assignSub2ApiProxies([entry])).get(entry.email.toLowerCase()) : null;
+          return startJob(entry.email, { ...entry, assignedProxyId: assigned?.id, teamParentJobId: job.id, teamWorkspaceId: task.workspaceId,
+            teamOwnerEmail: task.ownerEmail, autoTaskEligible: true, teamPoolUploadStatus: "pending" }, effectiveAccountProxyUrl(assigned?.url, consoleSettings.current.globalProxyUrl));
+        });
+        result.imported = true; result.jobId = child.id;
+      } catch (error) { result.imported = false; result.error = `邀请已发送，账号导入失败：${error.message}`; }
+      await persist();
+    }
   }
 
   function currentSmsPoolPolicy(job) {
@@ -5176,6 +5251,11 @@ export function createConsoleApp(options = {}) {
     const result = recordSmsPoolFailure(currentSmsPoolPolicy(job), job.smsOrderRoute, message, limit);
     if (!result) return;
     const route = job.smsOrderRoute;
+    const scope = smsPoolScope(job.smsClient?.apiKey, route.service);
+    const previous = sharedSmsPools.get(scope);
+    const shared = previous && previous.sources?.some(source => jobs.get(source.id)?.runId === source.runId && isActive(jobs.get(source.id)?.status)) ? previous : { policy: createSmsPoolPolicy(scope), sources: [], until: 0 };
+    if (!shared.sources.some(source => source.id === job.id && source.runId === job.runId)) shared.sources.push({ id: job.id, runId: job.runId });
+    recordSmsPoolFailure(shared.policy, route, message, limit); shared.until = Date.now() + 30 * 60_000; sharedSmsPools.set(scope, shared);
     appendJobLog(job, `[sms-pool] ${route.countryName}（ID ${route.country}）/供应商 ${route.providerId}：本次授权明确拒绝 ${result.count}/${limit} 次；${result.immediate ? "上游禁止 VoIP，立即排除该号池" : result.excluded ? "达到阈值，排除该号池并尝试下一候选" : "未达排除阈值，可继续换号"}。\n`);
   }
 
@@ -5217,15 +5297,19 @@ export function createConsoleApp(options = {}) {
     let order, cancellationQueued = false;
     try {
       const policy = smsClient.id === "smsbower" ? currentSmsPoolPolicy(job) : null;
-      const excludedPools = policy ? excludedSmsPools(policy, smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT) : [];
+      const shared = sharedSmsPools.get(smsPoolScope(smsClient.apiKey, config.service || "dr"));
+      const excludedPools = policy ? [...new Set([...excludedSmsPools(policy, smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT),
+        ...(shared?.until > Date.now() && shared.sources?.some(source => jobs.get(source.id)?.runId === source.runId && isActive(jobs.get(source.id)?.status)) ? excludedSmsPools(shared.policy, smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT) : [])])] : [];
       await saveJobMetadata(job);
       if (job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child) throw httpError(409, "任务已离开手机号步骤，未发起取号");
-      order = await smsClient.getNumber({ excludedPools });
-      const late = job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child;
+      order = await smsClient.getNumber({ excludedPools, allowCountryFallback: smsProviderSettingsState.settings.allowCountryFallback });
+      smsExpenses.track(job, smsClient.id, order, smsProviderSettingsState.settings.usdCnyRate);
+      const duplicate = [...jobs.values()].find(other => other !== job && other.smsProviderId === smsClient.id && other.smsNumber === order.number && other.smsOrderId);
+      const late = job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child || duplicate;
       appendJobLog(job, smsOrderLog(smsClient.name, order, { maxPrice: config?.maxPrice, late }));
       if (late) {
         cancellationQueued = true;
-        void smsCancellations.cancel({ jobId: job.id, providerId: smsClient.id, requestId: order.requestId }, smsClient).catch(() => {});
+        if (!duplicate || duplicate.smsOrderId !== order.requestId) void smsCancellations.cancel({ jobId: job.id, providerId: smsClient.id, requestId: order.requestId }, smsClient).catch(() => {});
         throw httpError(409, "任务已经不在手机号输入步骤，已提交号码取消请求");
       }
       job.smsOrderId = order.requestId;
@@ -5243,6 +5327,7 @@ export function createConsoleApp(options = {}) {
       if (!order && error.smsOrder) {
         order = error.smsOrder;
       }
+      if (order?.requestId) smsExpenses.track(job, smsClient.id, order, smsProviderSettingsState.settings.usdCnyRate);
       if (order?.requestId && job.smsOrderId === order.requestId) releaseSmsNumber(job, "error");
       else if (order?.requestId && !cancellationQueued) void smsCancellations.cancel({ jobId: job.id, providerId: smsClient.id, requestId: order.requestId }, smsClient).catch(() => {});
       if (error.smsOrder) appendJobLog(job, smsOrderLog(smsClient.name, order, { maxPrice: config?.maxPrice, invalid: true }));
@@ -5334,6 +5419,7 @@ export function createConsoleApp(options = {}) {
           const result = await smsClient.getSms(requestId);
           if (job.smsPollToken !== pollToken || job.status !== "phone_otp" || !job.child) return;
           if (result.status === "received") {
+            smsExpenses.settle(smsClient.id, requestId, "charged");
             if (job.smsLastSubmittedCode === result.code) {
               job.smsStatus = "error";
               job.smsError = "接码平台仍返回已提交过的验证码，已停止重复提交";
@@ -5402,7 +5488,7 @@ export function createConsoleApp(options = {}) {
     }
     if (requestId && smsClient) {
       const pending = smsCancellations.cancel({ jobId: job.id, providerId: smsClient.id, requestId }, smsClient).catch(() => {
-        job.smsAutoStopped = true;
+        job.smsAutoStopped = true; job.smsAwaitingCancellation = true;
         appendJobLog(job, `[sms] ${providerName} 号码取消请求未完成，已暂停自动换号并保留记录，后台继续重试取消。\n`);
       }).finally(() => {
         if (job.smsReleasePending === pending) {
@@ -5419,6 +5505,7 @@ export function createConsoleApp(options = {}) {
     const requestId = job.smsOrderId;
     const smsClient = job.smsClient;
     if (!requestId || !smsClient) return;
+    smsExpenses.settle(smsClient.id, requestId, "charged");
     stopSmsPolling(job);
     job.smsOrderId = null;
     job.smsOrderRoute = null;
@@ -5785,7 +5872,14 @@ export function createConsoleApp(options = {}) {
     }
     const eligible = selected.filter(job => job.resultSaved && !accountAutomationBlocked(job.email));
     if (!eligible.length) throw httpError(409, "选中的任务里没有已完成的导入文件");
-    return performUploadJobsToSub2Api(selected, config, profileState, { recoverAuthorization });
+    try {
+      const result = await performUploadJobsToSub2Api(selected, config, profileState, { recoverAuthorization });
+      for (const job of eligible) if (job.teamParentJobId) await recordTeamPoolUpload(job, "completed");
+      return result;
+    } catch (error) {
+      for (const job of eligible) if (job.teamParentJobId) await recordTeamPoolUpload(job, "failed", error);
+      throw error;
+    }
   }
 
   function isOAuthPoolAccount(account) {
@@ -7414,7 +7508,8 @@ export function createConsoleApp(options = {}) {
 
   function normalizeAccountRemark(value) {
     if (typeof value !== "string") throw httpError(400, "备注必须是文本");
-    if (value.length > 2000 || value.includes("\u0000")) throw httpError(400, "备注最多 2000 字，不能包含空字符");
+    const editable = value.replace(/\n?\[接码固定成本\][\s\S]*?\[\/接码固定成本\]/g, "");
+    if (editable.length > 2000 || value.includes("\u0000")) throw httpError(400, "备注最多 2000 字，不能包含空字符");
     return value;
   }
 
@@ -7434,12 +7529,13 @@ export function createConsoleApp(options = {}) {
   }
 
   function restoredAccountFinance(metadata) {
-    return { accountCostCny: restoredAccountCost(metadata.account_cost_cny),
+    return { accountBaseCostCny: restoredAccountCost(metadata.account_base_cost_cny ?? metadata.account_cost_cny),
+      accountCostCny: restoredAccountCost(metadata.account_cost_cny),
       accountCostUpdatedAt: Number.isFinite(Date.parse(metadata.account_cost_updated_at)) ? metadata.account_cost_updated_at : null };
   }
 
   async function updateJobRemark(job, value, tags = null) {
-    const remark = normalizeAccountRemark(value);
+    const remark = smsExpenses.remark(job.email, normalizeAccountRemark(value));
     const previousTags = readAccountTags(job.remark, job.accountTagsCleared);
     const matching = [...jobs.values()].filter((item) => item.email.toLowerCase() === job.email.toLowerCase());
     const updates = matching.map(item => ({
@@ -7563,7 +7659,7 @@ export function createConsoleApp(options = {}) {
           (Date.parse(right.updated_at || "") || 0) - (Date.parse(left.updated_at || "") || 0)
           || String(left.id).localeCompare(String(right.id), "en", { numeric: true })
         )[0];
-        const remark = !changed.length && Object.keys(snapshot).length ? job.remark || "" : source.notes ?? "";
+        const remark = smsExpenses.remark(job.email, !changed.length && Object.keys(snapshot).length ? job.remark || "" : source.notes ?? "");
         const nextSnapshot = Object.fromEntries(candidates.map((account) => [account.id, account.notes ?? ""]));
         const matching = [...jobs.values()].filter((item) => item.email.toLowerCase() === email);
         await Promise.all(matching.map(async (item) => {
@@ -9624,6 +9720,8 @@ export function createConsoleApp(options = {}) {
       accountTags: readAccountTags(job.remark, job.accountTagsCleared),
       remarkSyncPending: Boolean(job.remarkSyncPending),
       accountCostCny: restoredAccountCost(job.accountCostCny),
+      smsFixedCostCny: smsExpenses.total(job.email),
+      accountBaseCostCny: restoredAccountCost(job.accountBaseCostCny ?? job.accountCostCny),
       accountCostUpdatedAt: job.accountCostUpdatedAt || null,
       prompt: activeSessionReset(job)?.status === "cooling" ? "设备已登出，等待冷却结束后重新登录"
         : job.status === "queued"
@@ -9960,6 +10058,8 @@ export function createConsoleApp(options = {}) {
       teamOwnerWorkspaceIds: job.teamOwnerWorkspaceIds || [],
       teamParentJobId: job.teamParentJobId || null,
       teamWorkspaceId: job.teamWorkspaceId || null,
+      teamOwnerEmail: job.teamOwnerEmail || null,
+      workspaceInvitation: job.workspaceInvitation || null,
       teamPoolUploadStatus: job.teamPoolUploadStatus || null,
       teamPoolUploadError: job.teamPoolUploadError || null,
       sub2apiInPool: sub2ApiStatus.inPool,
@@ -10610,7 +10710,7 @@ export function createConsoleApp(options = {}) {
     email = accountLoginEmails.key(email);
     if(chatStore.work.has(email))throw httpError(409,"账号对话正在后台生成，请稍后删除");
     const costRecord=[...jobs.forAccount(email)].filter(j=>j.resultSaved).sort((x,y)=>String(x.createdAt).localeCompare(y.createdAt))[0];
-    if(costRecord)book.expense("account",email,costRecord.createdAt,cents(costRecord.accountCostCny||0));
+    if(costRecord)book.expense("account",email,costRecord.createdAt,cents(costRecord.accountBaseCostCny ?? costRecord.accountCostCny ?? 0));
     // Take a new snapshot before removing the source files, even if an older scan is pending.
     await refreshSubscriptionHistory();
     const sub2api = await deleteSub2ApiAccountsByEmail(email);
@@ -11905,10 +12005,45 @@ export function createConsoleApp(options = {}) {
     }
   }
 
+  async function recoverTeamTaskActions(job, startup = false) {
+    if (!job.teamParentJobId || job.status !== "completed" || !job.resultSaved || job.totpRotationIncomplete || job.totpRotationRemoteDisabled || !["failed", "completed"].includes(job.autoTaskStatus)
+      || shuttingDown || job.deleted || inspectionPaused(job.email) || accountAutomationBlocked(job.email) || sessionResetAutomationPaused(job.email) || job.poolRefreshAction || job.poolRefreshError) return;
+    if (startup) {
+      const config = sub2ApiSettingsConfig;
+      if (!config?.baseUrl || !config?.adminApiKey) return;
+      const state = await loadSub2ApiAccountStatus({ forceRefresh: true });
+      const status = getSub2ApiAccountStatusForJob(job, state);
+      if (!status.inPool || !status.accountIds.length) return;
+      const saved = await privateJsonIfPresent(job.outputPath);
+      const token = saved?.accounts?.find(a => sub2ApiAccountEmail(a) === job.email.toLowerCase())?.credentials?.refresh_token;
+      if (!token) return;
+      for (const id of status.accountIds) {
+        const remote = await fingerprintAccountReader(config, id);
+        if (sub2ApiAccountEmail(remote) !== job.email.toLowerCase() || remote.credentials?.refresh_token !== token) return;
+      }
+      if (config !== sub2ApiSettingsConfig || inspectionPaused(job.email) || accountAutomationBlocked(job.email)) return;
+      await recordTeamPoolUpload(job, "completed");
+    }
+    const configured = taskAutoActionsForPlanType(getJobPlanType(job) || "team");
+    const previous = job.autoTaskActions || [], done = previous.slice(0, job.autoTaskStatus === "completed" ? previous.length : job.autoTaskIndex || 0);
+    if (job.autoTaskStatus === "failed" && previous[job.autoTaskIndex || 0] === "rotate-logout-reauthorize-upload") return;
+    const missing = configured.filter(a => ["enable-overload-detection", "enable-overload-cooldown", IMPORT_FINGERPRINT_ACTION].includes(a) && !done.includes(a));
+    if (job.autoTaskStatus === "failed" && previous.slice(job.autoTaskIndex || 0).some(a => ["authorize-codex", "upload"].includes(a)) && job.teamPoolUploadStatus !== "completed") missing.unshift("upload");
+    if (!missing.length) {
+      if (job.autoTaskStatus === "failed" && job.teamPoolUploadStatus === "completed") { job.autoTaskStatus = "completed"; job.autoTaskError = null; await saveJobMetadata(job); }
+      return;
+    }
+    job.autoTaskActions = [...done, ...missing]; job.autoTaskIndex = done.length;
+    job.autoTaskStatus = "pending"; job.autoTaskError = null;
+    appendJobLog(job, `[auto] 子号继续 team 预设：${formatTaskAutoActions(missing)}。\n`);
+    await saveJobMetadata(job);
+    if (!startup) void runConfiguredTaskActions(job);
+  }
+
   async function queueConfiguredTaskActions(job) {
     if ((!job.autoTaskEligible && !["initial_authorization", "initial_web_login"].includes(job.lastOperationType)) || (!job.resultSaved && !job.webSessionAvailable) || job.autoTaskStatus !== "idle") return;
     const actions = job.teamParentJobId
-      ? workspaceMemberAutoActions(true)
+      ? workspaceMemberAutoActions(true, taskAutoActionsForPlanType(getJobPlanType(job) || "team"))
       : taskAutoActionsForPlanType(getJobPlanType(job));
     job.autoTaskEligible = false;
     if (!actions.length) { job.autoTaskStatus = "completed"; await saveJobMetadata(job); return; }
@@ -12015,6 +12150,7 @@ export function createConsoleApp(options = {}) {
 
   async function recordTeamPoolUpload(job, status, error = null) {
     if (!job?.teamParentJobId) return;
+    if (job.teamPoolUploadStatus === status && job.teamPoolUploadError === (error ? String(error?.message || error).slice(0, 500) : null)) return;
     job.teamPoolUploadStatus = status;
     job.teamPoolUploadError = error ? String(error?.message || error).slice(0, 500) : null;
     if (status === "completed") appendJobLog(job, "[workspace-members] OAuth 凭据已同步到 Sub2API 号池。\n");
@@ -12227,6 +12363,7 @@ export function createConsoleApp(options = {}) {
           account_tags_cleared: Boolean(job.accountTagsCleared),
           remark_tags_only: Boolean(job.remarkTagsOnly),
           account_cost_cny: restoredAccountCost(job.accountCostCny),
+          account_base_cost_cny: restoredAccountCost(job.accountBaseCostCny ?? job.accountCostCny),
           account_cost_updated_at: job.accountCostUpdatedAt || null,
           remark_sync_pending: Boolean(job.remarkSyncPending),
           remark_sync_backend: job.remarkSyncBackend || null,
@@ -12243,6 +12380,8 @@ export function createConsoleApp(options = {}) {
           team_owner_workspace_ids: job.teamOwnerWorkspaceIds || [],
           team_parent_job_id: job.teamParentJobId || null,
           team_workspace_id: job.teamWorkspaceId || null,
+          team_owner_email: job.teamOwnerEmail || null,
+          workspace_invitation: job.workspaceInvitation || null,
           team_pool_upload_status: job.teamPoolUploadStatus || null,
           team_pool_upload_error: job.teamPoolUploadError || null,
           workspace_oauth_pending: job.workspaceOAuthPending || null,
@@ -12635,6 +12774,7 @@ export function createConsoleApp(options = {}) {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
       shuttingDown = true;
+      await workspaceInvitations.stop();
       stopProxyUsage();
       clearTimeout(financeTimer);
       await iproyal.stop();
@@ -12676,6 +12816,8 @@ export function createConsoleApp(options = {}) {
         .map((child) => waitForChildExit(child, 3_000));
       await Promise.allSettled(activeJobs.map((job) => cancelJob(job)));
       await smsCancellations.stop();
+      await workspaceInvitations.stop();
+      await Promise.allSettled(smsCostWrites.values());
       await Promise.allSettled([
         ...childWaits,
         ...[...jobs.values()].map((job) => job.metadataWritePromise).filter(Boolean),
@@ -12714,6 +12856,8 @@ export function createConsoleApp(options = {}) {
   async function startRuntime() {
     await fs.mkdir(OUTPUT_ROOT, { recursive: true });
     book.open();
+    smsExpenses.open();
+    await workspaceInvitations.load();
     proxyDiagnostics.load(book.db);
     proxyRotation.load(book.db);
     smsProviderSettingsState = await loadSmsSettings(SMS_SETTINGS_PATH);
@@ -12737,6 +12881,22 @@ export function createConsoleApp(options = {}) {
       }
     }
     await syncCompletedOutputs(true);
+    for (const job of jobs.values()) {
+      const parent = jobs.get(job.teamParentJobId);
+      if (job.teamWorkspaceId && !job.teamOwnerEmail && parent?.teamOwnerWorkspaceIds?.includes(job.teamWorkspaceId)) job.teamOwnerEmail = parent.email;
+      const task = workspaceInvitations.latest(job.id); if (task) job.workspaceInvitation = task;
+      let activeOrder = null;
+      for (const line of (await readAccountLog(job, { full: true })).logs.split("\n")) {
+        const order = /\[sms-order\].*?平台 ([^；]+).*?订单 ([^；]+).*?手机号 ([^；]+).*?金额 ([0-9.]+) (USD|CNY)/.exec(line);
+        if (order) {
+          activeOrder = { provider: order[1] === "SMSBower" ? "smsbower" : order[1] === "LubanSMS" ? "luban" : null, requestId: order[2], number: order[3], cost: { amount: order[4], currency: order[5] } };
+          if (activeOrder.provider) smsExpenses.track(job, activeOrder.provider, activeOrder, smsProviderSettingsState.settings.usdCnyRate, /\[([^\]]+)\]/.exec(line)?.[1] || job.createdAt);
+        }
+        if (activeOrder?.provider && /获取短信验证码并自动提交|手机验证码已通过/.test(line)) smsExpenses.settle(activeOrder.provider, activeOrder.requestId, "charged", /\[(\d{4}-\d{2}-\d{2}T[^\]]+)\]/.exec(line)?.[1] || job.createdAt);
+      }
+      await syncSmsCost(job.email);
+    }
+    await Promise.allSettled(smsCostWrites.values());
     for (const job of jobs.values()) {
       try {
         await historySync.backfillJob(job);
@@ -12810,6 +12970,10 @@ export function createConsoleApp(options = {}) {
       }
       await restoreAccountSessionResets();
       if (shuttingDown) return;
+      for (const job of jobs.values()) {
+        try { await withEmailJobLock(job.email, () => recoverTeamTaskActions(job, true)); }
+        catch { appendJobLog(job, "[auto] 子号后置规则尚未核对号池凭据，保留原状态等待重试。\n"); }
+      }
       await restorePostAuthorizationActions();
       if (shuttingDown) return;
       for (const job of jobs.values()) {
@@ -12820,6 +12984,7 @@ export function createConsoleApp(options = {}) {
         }
       }
       smsCancellations.start();
+      workspaceInvitations.start();
       queueSchedulingPaused = false;
       scheduleQueuedJobs();
       requestSub2ApiStatusRefresh();

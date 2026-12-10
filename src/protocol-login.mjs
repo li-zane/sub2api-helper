@@ -1510,7 +1510,7 @@ async function reuseSavedWebLogin({ file, email, transport, chatgptBase, verbose
   return { client, reused: true, web: { ...saved.web, deviceId: identity.deviceId } };
 }
 
-async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, password, totpSecret, forceReauthentication = false,
+async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, password, totpSecret, forceReauthentication = false, requestedWorkspaceId = process.env.TOSUB2_INVITED_WORKSPACE_ID || null,
   emailOtpApiAvailable = process.env.TOSUB2_EMAIL_OTP_API_AVAILABLE === "1" }) {
   if (!client.browserIdentity) {
     client.browserIdentity = await getAccountBrowserIdentity(email, { root: client.transport?.accountIdentityRoot });
@@ -1615,7 +1615,7 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
   } else if (isWorkspaceSelectionPayload({ continue_url: authPage.finalUrl })) {
     loginMethod = "existing_session";
     authenticated = await loadWorkspaceSelectionPage(client, { authBase,
-      payload: { continue_url: authPage.finalUrl }, opened: authPage });
+      payload: { continue_url: authPage.finalUrl }, opened: authPage, requestedWorkspaceId });
     console.log("[3/5] Continue authenticated workspace selection.");
   } else {
     let pathname = authPage.finalUrl;
@@ -1663,7 +1663,7 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
   });
   const selection = await selectChatgptLoginWorkspaceIfNeeded(client, {
     authBase,
-    payload: authenticated,
+    payload: authenticated, requestedWorkspaceId,
   });
   authenticated = selection.payload;
   const workspaceId = selection.workspaceId;
@@ -1681,13 +1681,14 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
   };
 }
 
-export async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }) {
+export async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload, requestedWorkspaceId = null }) {
   if (!isWorkspaceSelectionPayload(payload)) return { payload, workspaceId: null };
   if (!hasWorkspace(payload) && new URL(getContinueUrl(payload) || "/workspace", authBase).pathname === "/workspace") {
-    payload = await loadWorkspaceSelectionPage(client, { authBase, payload });
+    payload = await loadWorkspaceSelectionPage(client, { authBase, payload, requestedWorkspaceId });
   }
   const available = uniqueWorkspaceAccounts({ accounts: payload?.["oai-client-auth-session"]?.workspaces }).filter(isUsableWorkspaceAccount);
-  const candidates = [...available.filter(isTeamWorkspaceAccount), ...available.filter(a => !isTeamWorkspaceAccount(a))];
+  const candidates = requestedWorkspaceId ? available.filter(a => a.id === requestedWorkspaceId) : [...available.filter(isTeamWorkspaceAccount), ...available.filter(a => !isTeamWorkspaceAccount(a))];
+  if (requestedWorkspaceId && !candidates.length) throw new Error("WORKSPACE_TARGET_UNAVAILABLE: 邀请目标空间尚未确认可用，请核对邀请状态后重试");
   if (!candidates.length) {
     console.log("[web] Workspace page did not include a selectable workspace; skipping selection.");
     return { payload, workspaceId: null };
@@ -1715,17 +1716,26 @@ export async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, pa
   }
 }
 
-async function loadWorkspaceSelectionPage(client, { authBase, payload, opened, verifiedWorkspaceId }) {
+async function loadWorkspaceSelectionPage(client, { authBase, payload, opened, verifiedWorkspaceId, requestedWorkspaceId }) {
   const target = new URL(getContinueUrl(payload) || "/workspace", authBase);
   if (target.origin !== new URL(authBase).origin) throw new Error("WORKSPACE_SELECTION_ORIGIN_INVALID: Workspace page origin does not match the active flow");
   if (hasWorkspace(payload)) return payload;
-  const page = opened || await client.follow(target.href, { referer: target.href, allowedOrigin: target.origin });
+  let page = opened || await client.follow(target.href, { referer: target.href, allowedOrigin: target.origin });
   assertWebAuthPageNotChallenge(page);
   if (new URL(page.finalUrl).origin !== target.origin) throw new Error("WORKSPACE_SELECTION_ORIGIN_INVALID: Workspace page origin does not match the active flow");
   // The accounts API already proved this explicitly selected workspace usable.
   // Preserve page/challenge/origin checks even when its HTML omits the list.
-  const session = workspaceSessionFromHtml(page.last?.text || "")
-    || (verifiedWorkspaceId ? { workspaces: [{ id: verifiedWorkspaceId }] } : null);
+  let session = workspaceSessionFromHtml(page.last?.text || "");
+  for (let attempt = 0; !session && requestedWorkspaceId && attempt < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+    page = await client.follow(target.href, { referer: target.href, allowedOrigin: target.origin });
+    assertWebAuthPageNotChallenge(page);
+    if (new URL(page.finalUrl).origin !== target.origin) throw new Error("WORKSPACE_SELECTION_ORIGIN_INVALID: Workspace page origin does not match the active flow");
+    session = workspaceSessionFromHtml(page.last?.text || "");
+  }
+  // This is a requested candidate, never proof of membership. The authenticated
+  // selection endpoint must accept it, then identifyWebPlan verifies the result.
+  session ||= (verifiedWorkspaceId || requestedWorkspaceId) ? { workspaces: [{ id: verifiedWorkspaceId || requestedWorkspaceId }] } : null;
   if (!session) throw new Error("WORKSPACE_SELECTION_UNAVAILABLE: Workspace page did not include selectable workspaces");
   return { ...payload, continue_url: page.finalUrl, page: { type: "workspace" }, "oai-client-auth-session": session };
 }

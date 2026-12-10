@@ -49,6 +49,7 @@ const upstream = http.createServer(async (req, res) => {
     return reply({ items: items.slice(offset, offset + 100), total: items.length, offset, limit: 100 });
   }
   if (req.method === "POST" && url.pathname === base + "/invites") {
+    if (serve) await new Promise(resolve => setTimeout(resolve, 1800));
     const parsed = JSON.parse(body);
     assert.deepEqual(Object.keys(parsed).sort(), ["email_addresses", "resend_emails", "role"]);
     assert.equal(parsed.role, "standard-user");
@@ -83,10 +84,21 @@ try {
     return { status: response.status, data: await response.json() };
   };
   const route = `/api/jobs/${id}/workspaces`;
+  const invite = async body => {
+    const accepted = await api(`${route}/invite`, body);
+    if (accepted.status !== 202) return accepted;
+    assert(!JSON.stringify(accepted.data).includes("Fixture-Password!"));
+    for (let end = Date.now() + 20000; Date.now() < end;) {
+      const task = (await api(`${route}/invite`)).data.task;
+      if (!["running", "pending"].includes(task.status)) return { status: 200, data: task };
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw Error("background invitation timed out");
+  };
   const listed = await api(route); assert.equal(listed.status, 200);
   if (serve) {
     console.log(`TEAM_MEMBERS_UI_URL=${base}`);
-    await new Promise(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); });
+    await new Promise(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); process.stdin.once("data", resolve); });
   } else {
     assert.equal(isWorkspaceOwner({ structure: "personal", role: "account-owner" }), false);
     assert.equal(isWorkspaceOwner({ structure: "workspace", role: "teamowner" }), true);
@@ -98,11 +110,11 @@ try {
     const snapshot = await api(`${route}/members?workspaceId=${workspaceId}`);
     assert.equal(snapshot.data.members.length, 102); assert.equal(snapshot.data.seats.available, 3);
     assert.equal((await api(`${route}/members?workspaceId=foreign`)).status, 403);
-    const emailOnly = await api(`${route}/invite`, { workspaceId, mode: "emails", text: "mailonly@example.test\nmailonly@example.test" });
+    const emailOnly = await invite({ workspaceId, mode: "emails", text: "mailonly@example.test\nmailonly@example.test" });
     assert.equal(emailOnly.data.invited, 1); assert.equal(emailOnly.data.imported, 0);
     assert.equal((await api("/api/jobs")).data.jobs.length, 1);
-    assert.equal((await api(`${route}/invite`, { workspaceId, mode: "quick", text: "incomplete@example.test" })).status, 400);
-    const quick = await api(`${route}/invite`, { workspaceId, mode: "quick", text: "child@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP\nfailure@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP" });
+    assert.equal((await invite({ workspaceId, mode: "quick", text: "incomplete@example.test" })).status, 400);
+    const quick = await invite({ workspaceId, mode: "quick", text: "child@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP\nfailure@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP" });
     assert.equal(quick.status, 200, JSON.stringify(quick.data));
     assert.equal(quick.data.invited, 1); assert.equal(quick.data.imported, 1);
     assert.equal(quick.data.results[1].invited, false);
@@ -110,6 +122,9 @@ try {
     assert.equal(jobs.filter(j => j.email === "child@example.test").length, 1);
     assert.equal(jobs.some(j => j.email === "failure@example.test"), false);
     assert.equal(jobs.find(j => j.email === "child@example.test").teamParentJobId, id);
+    assert.equal(jobs.find(j => j.email === "child@example.test").teamOwnerEmail, "owner@example.test");
+    const childId = jobs.find(j => j.email === "child@example.test").id;
+    assert.ok((await api(`/api/jobs/${id}/logs?view=credentials`)).data.entries.some(e => e.type === "workspace_members"));
     let completedChild;
     for (const deadline = Date.now() + 20_000; Date.now() < deadline;) {
       const latest = await api("/api/jobs");
@@ -118,14 +133,16 @@ try {
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.equal(completedChild?.status, "completed", "quick-import credentials automatically finish local OAuth authorization");
+    const childSpaces = await api(`/api/jobs/${childId}/workspaces`);
+    assert.equal(childSpaces.data.workspaces.workspaces.find(w => w.id === workspaceId).ownerEmail, "owner@example.test");
     assert.deepEqual(completedChild.autoTaskActions, ["authorize-codex", "upload"]);
     assert.equal(completedChild.teamPoolUploadStatus, "failed", "pool upload failure is reported, never falsely marked complete");
     assert.match(completedChild.teamPoolUploadError, /尚未配置 Sub2API/);
-    const retry = await api(`${route}/invite`, { workspaceId, mode: "quick", text: "child@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP" });
+    const retry = await invite({ workspaceId, mode: "quick", text: "child@example.test----Fixture-Password!----JBSWY3DPEHPK3PXP" });
     assert.equal(retry.data.results[0].status, "already_invited");
     assert.equal((await api("/api/jobs")).data.jobs.length, 2);
     const before = invites.length;
-    assert.equal((await api(`${route}/invite`, { workspaceId, mode: "emails", text: "over1@example.test\nover2@example.test" })).status, 409);
+    assert.equal((await invite({ workspaceId, mode: "emails", text: "over1@example.test\nover2@example.test" })).data.status, "failed");
     assert.equal(invites.length, before);
     assert.equal((await api(`${route}/remove-member`, { workspaceId, memberId: "owner" })).status, 409);
     assert.equal((await api(`${route}/remove-member`, { workspaceId, memberId: "user-0" })).data.removed, true);
@@ -133,7 +150,7 @@ try {
     seatsFail = true;
     const degraded = await api(`${route}/members?workspaceId=${workspaceId}`);
     assert.equal(degraded.status, 200); assert.equal(degraded.data.seats.available, null); assert.ok(degraded.data.seatsError);
-    assert.equal((await api(`${route}/invite`, { workspaceId, mode: "emails", text: "unknown@example.test" })).status, 409);
+    assert.equal((await invite({ workspaceId, mode: "emails", text: "unknown@example.test" })).data.status, "failed");
     role = "standard-user";
     assert.equal((await api(`${route}/members?workspaceId=${workspaceId}`)).status, 403);
     assert.equal((await api(route)).data.job.isMotherAccount, false);

@@ -13,7 +13,7 @@ const labels = {
   account_update: "更新账号", resume: "继续授权", retry: "重试授权", upload: "上传到 Sub2API",
   automatic_relogin: "自动重新登录并授权", cooldown: "账号冷却", workspace_switch: "切换工作空间",
   credential_update: "更新本地凭据", proxy_update: "更新账号代理", logout_all: "登出所有设备",
-  session_reset: "登出设备并重登授权", pool_refresh: "号池同步",
+  session_reset: "登出设备并重登授权", pool_refresh: "号池同步", workspace_invite: "空间成员邀请",
 };
 const root = job => path.dirname(job.outputPath);
 const indexFile = (job, id) => path.join(root(job), "operation-logs", `${id}.json`);
@@ -119,7 +119,7 @@ export async function readAccountLogEntries(job, { view = "protocol", entryId = 
     if (job.totpSecret) history.push({ id: "current-2fa", type: "2fa", stage: "current", at: job.createdAt,
       after: { totpSecret: job.totpSecret, localRecord: true, remoteEnabled: job.securityState?.totpEnabled ?? null } });
     const compact = compactTotpHistory(history);
-    const names = { email: "登录邮箱", password: "密码", "2fa": "2FA", web_session: "当前 Web 会话 / Cookie", codex_oauth: "当前 Codex OAuth", workspaces: "工作空间", phone: "接码手机号" };
+    const names = { email: "登录邮箱", password: "密码", "2fa": "2FA", web_session: "当前 Web 会话 / Cookie", codex_oauth: "当前 Codex OAuth", workspaces: "工作空间", workspace_members: "空间成员邀请", phone: "接码手机号" };
     const entries = compact.map(event => ({ id: event.id, type: event.type, at: event.at, stage: event.stage, compact: event.compact || false,
       label: event.compact ? event.label : `${names[event.type] || event.type} · ${event.stage === "current" ? "当前版本" : event.type === "email" ? "邮箱变更" : event.stage || "历史"}` }));
     const selected = entryId ? compact.find(event => event.id === entryId) || history.find(event => event.id === entryId) : null;

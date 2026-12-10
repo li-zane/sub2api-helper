@@ -47,7 +47,7 @@ export async function sampleLedger({
   );
   for (const [key, j] of local)
     if (j.resultSaved || poolEmails.has(key))
-      book.expense("account", key, j.createdAt, cents(j.accountCostCny || 0));
+      book.expense("account", key, j.createdAt, cents(j.accountBaseCostCny ?? j.accountCostCny ?? 0));
   const ids = [
     ...new Set(
       rows.map((r) => String(r.id)).filter((n) => /^[1-9]\d*$/.test(n)),

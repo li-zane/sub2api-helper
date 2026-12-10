@@ -9329,3 +9329,5 @@ select option {
 .project-release-meta{display:grid;gap:8px;margin:16px 0}.project-release-meta a{display:inline-flex;align-items:center;gap:4px;color:#075e96}
 .project-confirm{background:#fff6de;border:1px solid #e2cf90;padding:12px;border-radius:8px}.project-update-state{color:#185779}.project-updates [role=alert]{color:#8d2634}
 .upstream-catalog-tools{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0}
+
+.workspace-owner-email { flex-basis: 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
