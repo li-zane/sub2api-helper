@@ -17,6 +17,7 @@ import { useDisplayTimeZone } from "./use-display-time.jsx";
 import { usageRestricted } from "./codex-eligibility.mjs";
 import { totpRotationView } from "./totp-rotation-state.mjs";
 import React, { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
+const WorkspaceMembers = React.lazy(() => import("./workspace-members.jsx").then(module => ({ default: module.WorkspaceMembers })));
 import { createRoot } from "react-dom/client";
 import { readJsonResponse, workspaceFailureTooltip } from "./response-errors.js";
 import { accountMutationBlockReason } from "./account-action-state.mjs";
@@ -3961,6 +3962,10 @@ function JobRow({ job, token, onOpenChat, pricingAvailable, onOpenCost, poolPric
       </td>
       <td className={`plan-cell ${job.planType ? "" : "unknown"}`} title={job.planType || "未知"}>
         <span className="plan-tag">{formatPlanTypeLabel(job.planType, planTypeMapping)}</span>
+        {job.isMotherAccount && <span className="plan-tag mother-account-tag" title="该账号是组织空间的所有者">母号</span>}
+        {job.teamParentJobId && <span className="plan-tag mother-account-tag" title={job.teamPoolUploadError || "组织空间子号"}>
+          {job.teamPoolUploadStatus === "completed" ? "子号 · 已入池" : job.teamPoolUploadStatus === "failed" ? "子号 · 待入池" : job.teamPoolUploadStatus === "running" ? "子号 · 入池中" : "子号 · 待授权入池"}
+        </span>}
         {tagsAvailable && <AccountTags placement="plan" job={job} options={tagOptions} onLoadOptions={onLoadTagOptions}
           onRemoveOption={onRemoveTagOption} onSave={onSaveTags} />}
         <CredentialSyncNote sync={job.webCredentialSync} planTypeMapping={planTypeMapping} />
@@ -5080,6 +5085,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
   const [refreshing, setRefreshing] = useState(false);
   const [action, setAction] = useState("");
   const [dialogError, setDialogError] = useState("");
+  const [membersBusy, setMembersBusy] = useState(false);
 
   async function loadWorkspaces({ initial = false } = {}) {
     if (blocked) return;
@@ -5088,6 +5094,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
     setDialogError("");
     try {
       const data = await apiFetch(token, `/api/jobs/${job.id}/workspaces`);
+      if (data.job) onJobUpdate(data.job);
       const listedWorkspaces = data.workspaces?.workspaces || [];
       setWorkspaces(listedWorkspaces);
       setCurrentWorkspaceId(data.workspaces?.currentWorkspaceId || listedWorkspaces.find((item) => item.current)?.id || null);
@@ -5110,6 +5117,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
     apiFetch(token, `/api/jobs/${job.id}/workspaces`)
       .then((data) => {
         if (stopped) return;
+        if (data.job) onJobUpdate(data.job);
         const listedWorkspaces = data.workspaces?.workspaces || [];
         setWorkspaces(listedWorkspaces);
         setCurrentWorkspaceId(data.workspaces?.currentWorkspaceId || listedWorkspaces.find((item) => item.current)?.id || null);
@@ -5129,7 +5137,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
   }, [job.lastOperationAt, job.lastOperationType, job.status, blocked]);
 
   async function switchWorkspace(workspace) {
-    if (blocked || readOnlyReason) return;
+    if (blocked || readOnlyReason || membersBusy) return;
     if (!workspace?.id || workspace.id === currentWorkspaceId || action) return;
     if (isWorkspaceEntryDisabled(workspace)) return;
     setAction(workspace.id);
@@ -5168,7 +5176,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
     <AccessibleDialog
       className="workspace-dialog"
       labelledBy="workspace-dialog-title"
-      closeDisabled={Boolean(action)}
+      closeDisabled={Boolean(action) || membersBusy}
       onClose={onClose}
     >
       <div className="dialog-header">
@@ -5188,7 +5196,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
             type="button"
             className="icon-button dialog-header-btn"
             onClick={() => loadWorkspaces()}
-            disabled={blocked || loading || refreshing || Boolean(action)}
+            disabled={blocked || loading || refreshing || Boolean(action) || membersBusy}
             title="刷新工作空间"
             aria-label="刷新工作空间"
           >
@@ -5200,7 +5208,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
             autoFocus
             data-dialog-initial-focus
             onClick={onClose}
-            disabled={Boolean(action)}
+            disabled={Boolean(action) || membersBusy}
             title="关闭"
             aria-label="关闭工作空间"
           >
@@ -5237,7 +5245,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
                   className={`workspace-item${selected ? " selected" : ""}${disabled ? " is-disabled" : ""}`}
                   key={workspace.id}
                   onClick={() => switchWorkspace(workspace)}
-                  disabled={Boolean(readOnlyReason) || disabled || selected || Boolean(action)}
+                  disabled={Boolean(readOnlyReason) || disabled || selected || Boolean(action) || membersBusy}
                   title={failureTooltip || readOnlyReason || undefined}
                 >
                   <span className={`workspace-item-icon${selected ? " selected" : ""}${disabled ? " disabled" : ""}`} aria-hidden="true">
@@ -5335,6 +5343,8 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
           </div>
         )}
 
+        {!blocked && !loading && workspaces.length > 0 && <React.Suspense fallback={<p role="status">正在加载成员管理…</p>}><WorkspaceMembers token={token} job={job} workspaces={workspaces} readOnlyReason={action ? "正在切换工作空间" : readOnlyReason} onBusyChange={setMembersBusy} onImported={onWorkspaceSwitched} /></React.Suspense>}
+
         {!blocked && !loading && workspaces.length > 0 && dialogError && (
           <div className="dialog-error" role="alert">
             <CircleAlert size={15} />
@@ -5345,7 +5355,7 @@ function WorkspaceDialog({ token, job, readOnlyReason = "", planTypeMapping, onC
 
       <div className="dialog-actions workspace-dialog-actions">
         <span className="dialog-actions-spacer" />
-        <button type="button" className="cancel-button" onClick={onClose} disabled={Boolean(action)}>关闭</button>
+        <button type="button" className="cancel-button" onClick={onClose} disabled={Boolean(action) || membersBusy}>关闭</button>
       </div>
     </AccessibleDialog>
   );

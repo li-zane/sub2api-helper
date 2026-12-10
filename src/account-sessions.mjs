@@ -123,6 +123,7 @@ export async function probeAccountWebSession(job) {
   }
   return {
     ...(securityState ? { securityState } : {}), securitySyncError,
+    workspaceRoles: listing.workspaces,
     devices, deviceSyncError, workspaces, currentWorkspaceId: savedId, expiresAt: session.expiresAt || null,
     planType: available ? selected.planType : null,
     repairReason: invalidTokenWorkspace ? "web_workspace_unavailable"
@@ -301,7 +302,7 @@ function publicSessionDevice(device) {
 
 const webSessionRequests = new Map();
 
-async function requestWithWebSession(job, method, endpoint, jsonBody = undefined, options = {}) {
+export async function requestWithWebSession(job, method, endpoint, jsonBody = undefined, options = {}) {
   const key = webSessionPathForJob(job);
   const previous = webSessionRequests.get(key) || Promise.resolve();
   const pending = previous.catch(() => {}).then(() => performWebRequest(job, method, endpoint, jsonBody, options));
@@ -310,7 +311,7 @@ async function requestWithWebSession(job, method, endpoint, jsonBody = undefined
   finally { if (webSessionRequests.get(key) === pending) webSessionRequests.delete(key); }
 }
 
-async function performWebRequest(job, method, endpoint, jsonBody, { forceWebRefresh = false, refreshOnUnauthorized = true } = {}) {
+async function performWebRequest(job, method, endpoint, jsonBody, { forceWebRefresh = false, refreshOnUnauthorized = true, workspaceId } = {}) {
   const session = await readAccountWebSession(job);
   const chatgptBase = String(process.env.CHATGPT_BASE || DEFAULT_CHATGPT_BASE).replace(/\/$/, "");
   const transport = process.env.NODE_ENV !== "production" && process.env.TOSUB2_SESSION_NATIVE_HTTP === "1"
@@ -324,6 +325,7 @@ async function performWebRequest(job, method, endpoint, jsonBody, { forceWebRefr
   let loggedOut = false;
   let persistCookies = false;
   const parse = (response) => {
+    if (response.res.status === 204) return {};
     try { return JSON.parse(response.text); }
     catch {
       if (response.res.ok) throw new Error(`SESSION_PROVIDER_ERROR: HTTP ${response.res.status}: 上游未返回有效 JSON，尚未确认会话失效`);
@@ -348,7 +350,7 @@ async function performWebRequest(job, method, endpoint, jsonBody, { forceWebRefr
     const headers = { authorization: `Bearer ${session.accessToken}`, accept: "application/json",
       "x-requested-with": "XMLHttpRequest", priority: "u=1, i" };
     // Account discovery must still work when the previously selected space died.
-    if (session.web?.workspaceId && endpoint !== "/accounts/check/v4-2023-04-27") headers["chatgpt-account-id"] = session.web.workspaceId;
+    if (endpoint !== "/accounts/check/v4-2023-04-27" && (workspaceId || session.web?.workspaceId)) headers["chatgpt-account-id"] = workspaceId || session.web.workspaceId;
     return client.request(method, `${chatgptBase}/backend-api${endpoint}`, {
       headers, referer: `${chatgptBase}/`, origin: chatgptBase,
       ...(jsonBody === undefined ? {} : { json: jsonBody }), timeoutMs: REQUEST_TIMEOUT_MS,

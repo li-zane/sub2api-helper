@@ -24,6 +24,8 @@ import { recordAcceptedPhone, phoneOrderDetails } from "./credential-events.mjs"
 import { normalizeSecurityState, mergeSecurityState, publicSecurityState } from "./account-security.mjs";
 import { PoolUploadLocks, uniquePoolUploadAccounts } from "./pool-upload-lock.mjs";
 import { PoolUploadIntents } from "./pool-upload-intents.mjs";
+import { workspaceOwnerFields } from "../shared/workspace-role.mjs";
+import { readWorkspaceMembers, inviteWorkspaceMember, removeWorkspaceMember, workspaceMemberAutoActions } from "./workspace-members.mjs";
 import { poolCreateAccount, poolBatchResult } from "./pool-batch-result.mjs";
 import { Sub2ApiGroupReferences, isMissingPoolGroup } from "./sub2api-group-references.mjs";
 import {
@@ -509,6 +511,7 @@ export function createConsoleApp(options = {}) {
         throw error;
       }
       await reconcilePlanAutomations(job, snapshot.planType, { observedOnWeb: true });
+      if (snapshot.workspaceRoles) Object.assign(job, workspaceOwnerFields(snapshot.workspaceRoles));
       if (snapshot.securityState) job.securityState = mergeSecurityState(job.securityState, snapshot.securityState);
       await saveJobMetadata(job);
       if (!job.resultSaved && snapshot.planType) {
@@ -907,6 +910,7 @@ export function createConsoleApp(options = {}) {
           webLogin: true,
           accountSessions: true,
           accountWorkspaces: true,
+          workspaceMembers: true,
           accountUsage: true,
           accountPricing: true,
           sub2apiAccountStatus: true,
@@ -1652,7 +1656,14 @@ export function createConsoleApp(options = {}) {
       const config = normalizeSub2ApiConfig(body.config);
       const requestProfileState = normalizeSub2ApiProfileState(body.config, config);
       const selected = resolveSelectedJobs(body.ids);
-      sendJson(res, 200, await uploadJobsToSub2Api(selected, config, requestProfileState));
+      try {
+        const result = await uploadJobsToSub2Api(selected, config, requestProfileState);
+        for (const job of selected) await recordTeamPoolUpload(job, "completed");
+        sendJson(res, 200, result);
+      } catch (error) {
+        for (const job of selected.filter(job => job.teamParentJobId)) await recordTeamPoolUpload(job, "failed", error);
+        throw error;
+      }
       return;
     }
 
@@ -2004,7 +2015,7 @@ export function createConsoleApp(options = {}) {
       return;
     }
 
-    const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|authorize|retry|regenerate|relogin|proxy-binding|proxy-history|session-reset|web-login|web-session-check|setup-2fa|replace-2fa|add-password|replace-password|security-state|credentials|email|usage|logs|download|sms-number|luban-number|sessions(?:\/(?:logout|logout-all))?|workspaces(?:\/switch)?))?$/.exec(requestUrl.pathname);
+    const match = /^\/api\/jobs\/([a-f0-9-]+)(?:\/(input|cancel|authorize|retry|regenerate|relogin|proxy-binding|proxy-history|session-reset|web-login|web-session-check|setup-2fa|replace-2fa|add-password|replace-password|security-state|credentials|email|usage|logs|download|sms-number|luban-number|sessions(?:\/(?:logout|logout-all))?|workspaces(?:\/(?:switch|members|invite|remove-member))?))?$/.exec(requestUrl.pathname);
     if (!match) {
       sendJson(res, 404, { error: "Not found" });
       return;
@@ -2092,10 +2103,82 @@ export function createConsoleApp(options = {}) {
       if (!job.resultSaved && !job.webSessionAvailable) throw httpError(409, "请先登录 Web，再读取工作空间");
       try {
         await refreshJobProxyBinding(job);
-        sendJson(res, 200, { workspaces: await listAccountWorkspaces(job) });
+        const workspaces = await listAccountWorkspaces(job);
+        Object.assign(job, workspaceOwnerFields(workspaces.workspaces));
+        await saveJobMetadata(job);
+        sendJson(res, 200, { workspaces, job: publicJob(job) });
       } catch (error) {
         throw sessionApiError(error, job);
       }
+      return;
+    }
+    if (req.method === "GET" && action === "workspaces/members") {
+      try {
+        await refreshJobProxyBinding(job);
+        sendJson(res, 200, await readWorkspaceMembers(job, requestUrl.searchParams.get("workspaceId")));
+      } catch (error) { throw sessionApiError(error, job); }
+      return;
+    }
+    if (req.method === "POST" && action === "workspaces/invite") {
+      const body = await readJson(req);
+      if (!["emails", "quick"].includes(body.mode)) throw httpError(400, "请选择仅填邮箱或快捷导入");
+      const entries = body.mode === "quick" ? parseBatchEntries(body.text, mailRequestConfig)
+        : [...new Set(String(body.text || "").split(/[\s,;，；]+/).filter(Boolean).map(e => e.toLowerCase()))].map(email => ({ email }));
+      if (!entries.length || entries.length > 50) throw httpError(400, "一次请输入 1 至 50 个成员");
+      if (entries.some(e => !isEmail(e.email) || e.email.toLowerCase() === job.email.toLowerCase())) throw httpError(400, "请填写其他成员的有效邮箱");
+      if (body.mode === "quick" && entries.some(e => !e.password && !e.totpSecret)) throw httpError(400, "快捷导入请填写完整账号凭据；只有邮箱时请选择仅填邮箱");
+      let results;
+      try {
+        results = await withEmailJobLock(job.email, async () => {
+          if (isActive(job.status)) throw httpError(409, "请等待当前账号操作完成");
+          await refreshJobProxyBinding(job);
+          const snapshot = await readWorkspaceMembers(job, body.workspaceId);
+          const existing = new Map([...snapshot.members, ...snapshot.invites].map(m => [m.email.toLowerCase(), m]));
+          const needed = entries.filter(e => !existing.has(e.email.toLowerCase())).length;
+          if (needed && snapshot.seats.available === null) throw httpError(409, "席位信息未就绪，请刷新后重试");
+          if (needed > snapshot.seats.available) throw httpError(409, `当前可用席位 ${snapshot.seats.available}，本次需要 ${needed} 个席位`);
+          const outcomes = [];
+          for (const entry of entries) {
+            try {
+              const current = existing.get(entry.email.toLowerCase());
+              if (!current) await inviteWorkspaceMember(job, body.workspaceId, entry.email);
+              outcomes.push({ email: entry.email, invited: true, status: current ? current.pending ? "already_invited" : "already_member" : "invited" });
+            } catch { outcomes.push({ email: entry.email, invited: false, error: "邀请失败，请检查席位与邮箱后重试" }); }
+          }
+          return outcomes;
+        });
+      } catch (error) { throw sessionApiError(error, job); }
+      // Release the parent lock before taking child locks. Existing accounts and
+      // their running workflows keep their credentials; imports are deduplicated.
+      if (body.mode === "quick") for (let index = 0; index < entries.length; index++) {
+        const result = results[index];
+        if (!result.invited) continue;
+        const entry = entries[index];
+        try {
+          const child = await withEmailJobLock(entry.email, async () => {
+            const existing = findJobByEmail(entry.email);
+            if (existing) return existing;
+            const assigned = consoleSettings.current.accountProxyMode === "sub2api" ? (await assignSub2ApiProxies([entry])).get(entry.email.toLowerCase()) : null;
+            return startJob(entry.email, { ...entry, assignedProxyId: assigned?.id, teamParentJobId: job.id, teamWorkspaceId: body.workspaceId, autoTaskEligible: true, teamPoolUploadStatus: "pending" }, effectiveAccountProxyUrl(assigned?.url, consoleSettings.current.globalProxyUrl));
+          });
+          result.imported = true; result.jobId = child.id;
+        } catch { result.imported = false; result.error = "邀请已发送，账号入池失败；可用相同凭据重试快捷导入"; }
+      }
+      appendJobLog(job, `[workspace-members] 成员邀请 ${results.filter(r => r.invited).length}/${results.length}；快捷入池 ${results.filter(r => r.imported).length}。\n`);
+      sendJson(res, 200, { results, invited: results.filter(r => r.invited).length, imported: results.filter(r => r.imported).length });
+      return;
+    }
+    if (req.method === "POST" && action === "workspaces/remove-member") {
+      const body = await readJson(req);
+      try {
+        const result = await withEmailJobLock(job.email, async () => {
+          if (isActive(job.status)) throw httpError(409, "请等待当前账号操作完成");
+          await refreshJobProxyBinding(job);
+          return removeWorkspaceMember(job, body.workspaceId, body.memberId);
+        });
+        appendJobLog(job, "[workspace-members] 已移除空间成员。\n");
+        sendJson(res, 200, result);
+      } catch (error) { throw sessionApiError(error, job); }
       return;
     }
     if (req.method === "POST" && action === "workspaces/switch") {
@@ -2446,8 +2529,12 @@ export function createConsoleApp(options = {}) {
       resultSaved: false,
       planType: null,
       loginMode,
+      teamParentJobId: credentials.teamParentJobId || null,
+      teamWorkspaceId: credentials.teamWorkspaceId || null,
       password,
       totpSecret,
+      autoTaskEligible: credentials.autoTaskEligible === true,
+      teamPoolUploadStatus: credentials.teamPoolUploadStatus || null,
       remark: normalizeAccountRemark(credentials.remark || ""),
       accountCostCny: 0,
       accountCostUpdatedAt: null,
@@ -3033,6 +3120,7 @@ export function createConsoleApp(options = {}) {
       await finishSub2ApiAutoRepairSuccess(job);
       if (job.poolRefreshAction) await synchronizePoolRefresh(job);
       await queueConfiguredTaskActions(job);
+      if (job.teamParentJobId && !job.autoTaskActions?.includes("upload")) void uploadTeamChildToPool(job);
       scheduleQueuedJobs();
       return;
     }
@@ -3490,6 +3578,8 @@ export function createConsoleApp(options = {}) {
       await inspectImportedAccountSecurity(job, { allowBanned: job.manualBannedWebLogin });
       job.webLoginCompletedAt = new Date().toISOString();
       job.webSessionAvailable = true;
+      try { Object.assign(job, workspaceOwnerFields((await listAccountWorkspaces(job)).workspaces)); }
+      catch { appendJobLog(job, "[workspace] 所有者身份待下次空间检查核对。\n"); }
       const plan = webSession?.web?.planType || job.webLoginPlanType;
       await reconcilePlanAutomations(job, plan, { observedOnWeb: true });
       if (plan && consoleSettings.current.accountProxyMode === "plan" && !accountAutomationBlocked(job.email) && !poolPaused) {
@@ -3552,6 +3642,12 @@ export function createConsoleApp(options = {}) {
   }
 
   function restoreWebLoginState(job, metadata) {
+    job.teamOwnerWorkspaceIds = Array.isArray(metadata.team_owner_workspace_ids) ? metadata.team_owner_workspace_ids.filter(id => typeof id === "string").slice(0, 100) : [];
+    job.teamParentJobId = metadata.team_parent_job_id || null;
+    job.teamWorkspaceId = metadata.team_workspace_id || null;
+    job.teamPoolUploadStatus = ["running", "pending", "completed", "failed"].includes(metadata.team_pool_upload_status)
+      ? metadata.team_pool_upload_status === "running" ? "pending" : metadata.team_pool_upload_status : null;
+    job.teamPoolUploadError = metadata.team_pool_upload_error || null;
     job.initialWebImport = metadata.initial_web_import === true;
     job.webSessionMonitorRepair = metadata.web_session_monitor_repair === true;
     job.manualBannedWebLogin = metadata.manual_banned_web_login === true;
@@ -9860,6 +9956,12 @@ export function createConsoleApp(options = {}) {
       status: job.status,
       displayStatus: displayStatus || (inspectionPaused(job.email)?"inspection_paused":displayLoginStatus(job)),
       planType,
+      isMotherAccount: Boolean(job.teamOwnerWorkspaceIds?.length),
+      teamOwnerWorkspaceIds: job.teamOwnerWorkspaceIds || [],
+      teamParentJobId: job.teamParentJobId || null,
+      teamWorkspaceId: job.teamWorkspaceId || null,
+      teamPoolUploadStatus: job.teamPoolUploadStatus || null,
+      teamPoolUploadError: job.teamPoolUploadError || null,
       sub2apiInPool: sub2ApiStatus.inPool,
       sub2apiEnabled: sub2ApiStatus.enabled,
       sub2apiPriority: sub2ApiStatus.priority,
@@ -11805,7 +11907,9 @@ export function createConsoleApp(options = {}) {
 
   async function queueConfiguredTaskActions(job) {
     if ((!job.autoTaskEligible && !["initial_authorization", "initial_web_login"].includes(job.lastOperationType)) || (!job.resultSaved && !job.webSessionAvailable) || job.autoTaskStatus !== "idle") return;
-    const actions = taskAutoActionsForPlanType(getJobPlanType(job));
+    const actions = job.teamParentJobId
+      ? workspaceMemberAutoActions(true)
+      : taskAutoActionsForPlanType(getJobPlanType(job));
     job.autoTaskEligible = false;
     if (!actions.length) { job.autoTaskStatus = "completed"; await saveJobMetadata(job); return; }
     job.autoTaskActions = actions;
@@ -11898,8 +12002,38 @@ export function createConsoleApp(options = {}) {
 
   async function runConfiguredUploadAction(job) {
     const config = sub2ApiSettingsConfig;
-    if (!config?.baseUrl || !config?.adminApiKey) throw new Error("尚未配置 Sub2API 后端地址和管理员 API Key");
-    await uploadJobsToSub2Api([job], config, snapshotSub2ApiProfileState());
+    if (job.teamParentJobId) await recordTeamPoolUpload(job, "running");
+    try {
+      if (!config?.baseUrl || !config?.adminApiKey) throw new Error("尚未配置 Sub2API 后端地址和管理员 API Key");
+      await uploadJobsToSub2Api([job], config, snapshotSub2ApiProfileState());
+      if (job.teamParentJobId) await recordTeamPoolUpload(job, "completed");
+    } catch (error) {
+      if (job.teamParentJobId) await recordTeamPoolUpload(job, "failed", error);
+      throw error;
+    }
+  }
+
+  async function recordTeamPoolUpload(job, status, error = null) {
+    if (!job?.teamParentJobId) return;
+    job.teamPoolUploadStatus = status;
+    job.teamPoolUploadError = error ? String(error?.message || error).slice(0, 500) : null;
+    if (status === "completed") appendJobLog(job, "[workspace-members] OAuth 凭据已同步到 Sub2API 号池。\n");
+    else if (status === "failed") appendJobLog(job, `[workspace-members] 号池同步待重试：${job.teamPoolUploadError}\n`);
+    touch(job);
+    await saveJobMetadata(job);
+  }
+
+  async function uploadTeamChildToPool(job) {
+    if (["running", "completed"].includes(job.teamPoolUploadStatus) || job.deleted) return;
+    await recordTeamPoolUpload(job, "running");
+    try {
+      const config = sub2ApiSettingsConfig;
+      if (!config?.baseUrl || !config?.adminApiKey) throw new Error("未配置 Sub2API 后端和管理员 API Key");
+      await uploadJobsToSub2Api([job], config, snapshotSub2ApiProfileState());
+      await recordTeamPoolUpload(job, "completed");
+    } catch (error) {
+      await recordTeamPoolUpload(job, "failed", error);
+    }
   }
 
   async function runImportFingerprintCheck(job) {
@@ -12106,6 +12240,11 @@ export function createConsoleApp(options = {}) {
           plan_type: job.planType || null,
           workspace_plan_type: job.workspacePlanType || null,
           workspace_account_id: job.workspaceAccountId || null,
+          team_owner_workspace_ids: job.teamOwnerWorkspaceIds || [],
+          team_parent_job_id: job.teamParentJobId || null,
+          team_workspace_id: job.teamWorkspaceId || null,
+          team_pool_upload_status: job.teamPoolUploadStatus || null,
+          team_pool_upload_error: job.teamPoolUploadError || null,
           workspace_oauth_pending: job.workspaceOAuthPending || null,
           plan_automation_plan_type: job.planAutomationPlanType || null,
           completed_at: job.completedAt || null,
