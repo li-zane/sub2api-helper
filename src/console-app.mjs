@@ -2432,8 +2432,10 @@ export function createConsoleApp(options = {}) {
     const job = {
       id,
       email,
-      status: "queued",
-      prompt: "已加入任务队列",
+      // Other accounts can drain the queue while credential history is saved.
+      // Admit this account only after its initial login mode has been selected.
+      status: "starting",
+      prompt: "正在保存登录资料",
       createdAt,
       updatedAt: createdAt,
       lastOperationAt: createdAt,
@@ -2539,6 +2541,8 @@ export function createConsoleApp(options = {}) {
       before: null, after: { totpSecret } });
     await saveJobMetadata(job);
     if (process.env.NODE_ENV === "test" && process.env.TOSUB2_TEST_LEGACY_IMPORT === "1") {
+      job.status = "queued";
+      job.prompt = "已加入任务队列";
       beginAccountLogOperation(job, "initial_authorization");
       scheduleQueuedJobs();
     } else {
