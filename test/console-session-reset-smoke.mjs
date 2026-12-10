@@ -8,7 +8,7 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { seedWebSession } from "./account-web-fixture.mjs";
 
-for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSION_RESET_SCENARIO] : ["degradation-start", "degradation-end", "degradation-logout-failure", "degradation-cancel", "degradation-manual-disable", "degradation-retry", "manual-proxy", "manual-direct", "automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "oauth-failure", "proxy-changed", "sync-retry", "sync-cancel", "sync-cancel-running", "quota-resume", "queued", "automation-paused", "local-oauth", "oauth-retry", "banned", "batch-default", "batch-delay", "batch-direct", "batch-cancel", "batch-mixed", "manual-disabled", "manual-disable-during-reset", "single-delay", "manual-logout-failure", "pause-failure", "restore-failure", "multi-sync-failure", "multi-original-off", "multi-restore-failure", "legacy-delay", "expired-on-logout", "expired-automatic", "expired-before-reset", "expired-missing", "expired-recovery-failure", "expired-recovery-cancel", "expired-recovery-restart", "expired-cooldown-restart", "expired-still-unauthorized", "expired-route-changed", "expired-route-changed-restart"])) {
+for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSION_RESET_SCENARIO] : ["degradation-start", "degradation-end", "degradation-logout-failure", "degradation-cancel", "degradation-manual-disable", "degradation-retry", "manual-proxy", "manual-direct", "automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "logout-retry", "oauth-failure", "proxy-changed", "sync-retry", "sync-cancel", "sync-cancel-running", "quota-resume", "queued", "automation-paused", "local-oauth", "oauth-retry", "oauth-retry-action", "banned", "batch-default", "batch-delay", "batch-direct", "batch-cancel", "batch-mixed", "manual-disabled", "manual-disable-during-reset", "single-delay", "manual-logout-failure", "pause-failure", "restore-failure", "multi-sync-failure", "multi-original-off", "multi-restore-failure", "legacy-delay", "expired-on-logout", "expired-automatic", "expired-before-reset", "expired-missing", "expired-recovery-failure", "expired-recovery-cancel", "expired-recovery-restart", "expired-cooldown-restart", "expired-still-unauthorized", "expired-route-changed", "expired-route-changed-restart"])) {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-reset-http-")), email = "reset@example.test";
   const id = "11111111-1111-4111-8111-111111111111", dir = path.join(temp, id), trace = path.join(temp, "trace.jsonl");
   const automatic = ["automatic", "automatic-overdue", "automatic-logout-first", "logout-failure", "automation-paused", "expired-automatic"].includes(scenario), direct = ["manual-direct", "batch-direct"].includes(scenario);
@@ -19,6 +19,7 @@ for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSIO
   let failPause = scenario === "pause-failure", failRestore = ["restore-failure", "multi-restore-failure"].includes(scenario);
   let child, headers, logs = "", logouts = 0, updates = 0, creates = 0, failSync = ["sync-retry", "sync-cancel"].includes(scenario), cacheClears = 0;
   let webExpired = false, webProbes = 0;
+  let failLogout = ["logout-failure", "manual-logout-failure", "degradation-logout-failure", "logout-retry"].includes(scenario);
   let releaseClear;
   const clearGate = scenario === 'sync-cancel-running' ? new Promise(resolve => { releaseClear = resolve; }) : null;
   const webAccessToken = `web.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.signature`;
@@ -56,7 +57,7 @@ for (const scenario of (process.env.SESSION_RESET_SCENARIO ? [process.env.SESSIO
         return json(res, { error: 'fixture expired session' }, 401);
       }
       logouts++; await append({ phase: "logout" });
-      const failed = ["logout-failure", "manual-logout-failure", "degradation-logout-failure"].includes(scenario);
+      const failed = failLogout;
       return json(res, failed ? { error: "fixture logout rejected" } : { ok: true }, failed ? 503 : 200);
     }
     return json(res, { error: "unexpected official request" }, 404);
@@ -159,7 +160,7 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_ENV: "test", ONBOARDING_OUTPUT_ROOT: temp,
         LOCALAPPDATA: temp, TOSUB2_CREDENTIAL_KEY: "ab".repeat(32), TOSUB2_LINUX_CREDENTIAL_ROOT: path.join(temp, "credentials"), TOSUB2_MAC_CREDENTIAL_ROOT: path.join(temp, "credentials"),
         SUB2API_MONITOR_ENABLED: "0", CHATGPT_BASE: officialBase, AUTH_BASE: officialBase, SESSION_RESET_TRACE: trace,
-        SESSION_RESET_GATE: gate, SESSION_RESET_FAIL_OAUTH: ["oauth-failure", "oauth-retry", "degradation-retry"].includes(scenario) && !(await fs.access(gate+".retry").then(()=>true,()=>false)) ? "1" : "0", TOSUB2_SESSION_NATIVE_HTTP: "0",
+        SESSION_RESET_GATE: gate, SESSION_RESET_FAIL_OAUTH: ["oauth-failure", "oauth-retry", "oauth-retry-action", "degradation-retry"].includes(scenario) && !(await fs.access(gate+".retry").then(()=>true,()=>false)) ? "1" : "0", TOSUB2_SESSION_NATIVE_HTTP: "0",
         SESSION_RESET_WEB_GATE: recoverWeb ? gate + '.web' : '', SESSION_RESET_FAIL_WEB: scenario === 'expired-recovery-failure' ? '1' : '0',
         ONBOARDING_PROTOCOL_SCRIPT: path.resolve("test/mock-session-reset-protocol.mjs") } });
     child.stdout.on("data", b => { logs += b; }); child.stderr.on("data", b => { logs += b; });
@@ -420,11 +421,28 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
     } else if (scenario === "automation-paused") {
       await wait(async () => (await job()).sessionReset?.status === "failed", "automatic eligibility was not checked");
       assert.equal(logouts, 0); assert.equal(updates, 0); assert.equal(row.schedulable, false);
-    } else if (["logout-failure", "manual-logout-failure"].includes(scenario)) {
+    } else if (["logout-failure", "manual-logout-failure", "logout-retry"].includes(scenario)) {
       await wait(async () => (await job()).sessionReset?.status === "failed", "logout failure state");
       assert.equal(logouts, 1); assert.equal(updates, 0); assert.equal(row.schedulable, false);
       assert(!((await fs.readFile(trace, "utf8")).includes('"phase":"web"')));
       assert(!((await fs.readFile(trace, "utf8")).includes('"phase":"web-only"')), 'unconfirmed provider failure started Web recovery');
+      if (scenario === "logout-retry") {
+        await wait(async () => {
+          const current = await job();
+          const saved = JSON.parse(await fs.readFile(path.join(temp, "account-session-resets.json"), "utf8")).accounts[email];
+          const metadata = JSON.parse(await fs.readFile(path.join(dir, "job-meta.json"), "utf8"));
+          return current.canResetSessions && saved.status === "failed" && metadata.status === "failed";
+        }, "logout failure not durably retryable");
+        await stop(); failLogout = false; await start();
+        const retried = await api(`/api/jobs/${id}/retry`, {});
+        assert.equal(retried.status, 200, "generic retry rejected a failed logout: " + JSON.stringify(retried.data));
+        await wait(async () => (await fs.readFile(trace, "utf8")).includes('"phase":"oauth"'), "logout retry never reached OAuth");
+        assert.equal(logouts, 2); assert.equal(updates, 0); assert.equal(row.schedulable, false);
+        await fs.writeFile(gate, "continue");
+        await wait(async () => (await job()).sessionReset?.status === "completed", "logout retry did not complete");
+        assert.equal(updates, 1); assert.equal(row.schedulable, true); assert.equal(row.proxy_id, 3);
+        assert.equal((await job()).sessionReset.poolPaused, false);
+      }
     } else {
       await wait(async () => (await fs.readFile(trace, "utf8")).includes('"phase":"oauth"'), "OAuth never started");
       assert.equal(logouts, 1); assert.equal(updates, 0);
@@ -451,7 +469,7 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       assert.equal(web.proxy, direct ? "" : "http://fixed.fixture:8080/"); assert.equal(transport.proxy, direct ? null : "http://fixed.fixture:8080/");
       assert.equal(web.mode, scenario === "local-oauth" ? "local" : "sub2api"); assert.equal(web.oauthProxyId, direct || scenario === "local-oauth" ? "" : "3");
       await fs.writeFile(gate, "continue");
-      if (["oauth-failure", "oauth-retry"].includes(scenario)) {
+      if (["oauth-failure", "oauth-retry", "oauth-retry-action"].includes(scenario)) {
         // A public failure can precede durable reset/pool metadata writes.
         // Restart only once the failed attempt has fully released its actions.
         await wait(async () => {
@@ -520,7 +538,7 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
           assert.equal(webOnly.phased, "0", "Web recovery invoked the Codex binding step");
           assert.equal(row.proxy_id, 3);
         }
-        if (scenario === "oauth-retry") {
+        if (["oauth-retry", "oauth-retry-action"].includes(scenario)) {
           const firstReset = JSON.parse(await fs.readFile(path.join(temp, "account-session-resets.json"), "utf8")).accounts[email];
           assert(firstReset.logoutCompletedAt, "the first logout was not recorded");
           assert.equal((await job()).webSessionAvailable, true, "the failed OAuth attempt did not leave a Web session");
@@ -529,7 +547,8 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
           await fs.unlink(gate);
           await start();
           await wait(async () => (await job()).canResetSessions, 'restored OAuth failure did not become retryable');
-          const retried = await api(`/api/jobs/${id}/session-reset`, {}); assert.equal(retried.status, 202, JSON.stringify({response:retried.data,job:await job()}));
+          const retried = await api(`/api/jobs/${id}/${scenario === "oauth-retry-action" ? "retry" : "session-reset"}`, {});
+          assert.equal(retried.status, scenario === "oauth-retry-action" ? 200 : 202, JSON.stringify({response:retried.data,job:await job()}));
           await wait(async () => (await fs.readFile(trace, "utf8")).match(/"phase":"oauth"/g)?.length === 2, "OAuth retry never started");
           assert.equal(logouts, 1, "retry repeated the already confirmed logout");
           assert.equal(row.schedulable, false, "retry resumed scheduling before OAuth verification");

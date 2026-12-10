@@ -2177,7 +2177,13 @@ export function createConsoleApp(options = {}) {
     }
     if (req.method === "POST" && action === "retry") {
       const body = await readJson(req);
-      await withEmailJobLock(job.email, () => retryJob(job, body));
+      await withEmailJobLock(job.email, async () => {
+        if (accountSessionResets.get(job.email)?.status === "failed") {
+          await startAccountSessionReset(job, { cooldownMinutes: 0 });
+          return;
+        }
+        await retryJob(job, body);
+      });
       sendJson(res, 200, { job: publicJob(job) });
       return;
     }
