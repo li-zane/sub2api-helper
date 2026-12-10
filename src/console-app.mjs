@@ -2977,6 +2977,14 @@ export function createConsoleApp(options = {}) {
           return;
         }
         if (job.workspaceOAuthCandidatePath) {
+          const account = exported.accounts[0];
+          account.account_id = pendingWorkspace.workspaceId;
+          account.plan_type = pendingWorkspace.planType;
+          account.credentials = { ...account.credentials, account_id: pendingWorkspace.workspaceId,
+            chatgpt_account_id: pendingWorkspace.workspaceId, plan_type: pendingWorkspace.planType };
+          account.extra = { ...account.extra, account_id: pendingWorkspace.workspaceId,
+            chatgpt_account_id: pendingWorkspace.workspaceId, workspace_id: pendingWorkspace.workspaceId,
+            plan_type: pendingWorkspace.planType };
           await writePrivateJsonAtomic(job.outputPath, exported);
           await removePrivateFile(job.workspaceOAuthCandidatePath);
           job.workspaceOAuthCandidatePath = null;

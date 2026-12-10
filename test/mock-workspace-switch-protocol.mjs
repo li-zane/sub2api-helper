@@ -16,6 +16,7 @@ if (process.env.WORKSPACE_SWITCH_GATE) {
 }
 const scenario = await fs.readFile(process.env.WORKSPACE_SWITCH_SCENARIO, "utf8");
 const workspaceId = scenario === "mismatch" ? process.env.WORKSPACE_SWITCH_STALE_ID : expectedWorkspaceId;
+const metadataId = process.argv.includes("--refresh-sub2api") ? "auth-session-id-not-workspace" : workspaceId;
 const planType = scenario === "mismatch" ? "free" : expectedPlanType;
 const token = `header.${Buffer.from(JSON.stringify({
   exp: Math.floor(Date.now() / 1000) + 3600,
@@ -23,8 +24,8 @@ const token = `header.${Buffer.from(JSON.stringify({
 })).toString("base64url")}.signature`;
 await fs.mkdir(path.dirname(output), { recursive: true });
 await fs.writeFile(output, JSON.stringify({ type: "sub2api-data", version: 1, accounts: [{
-  name: `oauth---${email}`, account_id: workspaceId, plan_type: planType, platform: "openai", type: "oauth",
-  credentials: { email, access_token: token, id_token: token, refresh_token: "new-workspace-refresh", chatgpt_account_id: workspaceId, plan_type: planType },
-  extra: { email, account_id: workspaceId, chatgpt_account_id: workspaceId, workspace_id: workspaceId, plan_type: planType },
+  name: `oauth---${email}`, account_id: metadataId, plan_type: planType, platform: "openai", type: "oauth",
+  credentials: { email, access_token: token, id_token: token, refresh_token: "new-workspace-refresh", chatgpt_account_id: metadataId, plan_type: planType },
+  extra: { email, account_id: metadataId, chatgpt_account_id: metadataId, workspace_id: metadataId, plan_type: planType },
 }] }));
 console.log(`[ok] Saved sub2api import: ${output}`);
