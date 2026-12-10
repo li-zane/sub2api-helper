@@ -342,7 +342,16 @@ for(const Klass of [WebSessionMonitor,OverloadMonitor,OverloadCooldown,ModelFing
       if (scenario === 'expired-route-changed') proxy.ip_address = '198.51.100.99';
       await fs.writeFile(gate + '.web', 'continue');
       if (['expired-recovery-failure', 'expired-still-unauthorized', 'expired-route-changed'].includes(scenario)) {
-        await wait(async () => (await job()).sessionReset?.status === 'failed', 'failed Web recovery did not stop reset');
+        // A public failure precedes durable reset and enclosing job writes.
+        // Wait for both before Windows terminates the server for the restart.
+        await wait(async () => {
+          const current = await job();
+          const saved = JSON.parse(await fs.readFile(path.join(temp, 'account-session-resets.json'), 'utf8')).accounts[email];
+          const metadata = JSON.parse(await fs.readFile(path.join(dir, 'job-meta.json'), 'utf8'));
+          return current.sessionReset?.status === 'failed' && saved?.status === 'failed'
+            && !current.webLoginPending && metadata.status === 'failed'
+            && metadata.pool_refresh_error === current.poolRefreshError;
+        }, 'failed Web recovery not durably recorded');
         assert.equal(logouts, 0); assert.equal(updates, 0); assert.equal(row.credentials.access_token, 'old');
         assert.equal(row.schedulable, false); assert.equal((await job()).sessionReset.poolPaused, true);
         const events = (await fs.readFile(trace, 'utf8')).trim().split('\n').map(JSON.parse);
