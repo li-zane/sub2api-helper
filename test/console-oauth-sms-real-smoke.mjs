@@ -43,7 +43,7 @@ const calls = [], upstream = http.createServer(async (req, res) => {
   if (u.pathname === "/api/accounts/mfa/issue_challenge") return json({ success: true });
   if (u.pathname === "/api/accounts/mfa/verify") { assert.match(body.code, /^\d{6}$/); return json({ page: { type: "add_phone" }, continue_url: upstreamBase + "/add-phone" }); }
   if (u.pathname === "/api/accounts/add-phone/send") { assert.match(body.phone_number, /^\+1202555000[12]$/);
-    if (body.phone_number.endsWith("1")) return json({ error: { message: "We've detected suspicious behavior from phone numbers similar to yours." } }, 400);
+    if (body.phone_number.endsWith("1")) return json({ error: { message: "Phone number already in use. Please use a different phone number. (phone_number_in_use)" } }, 400);
     return json({ continue_url: upstreamBase + "/phone-verification" }); }
   if (u.pathname === "/api/accounts/phone-otp/validate") { assert.equal(body.code, "654321"); return json({ continue_url: callback }); }
   if (u.pathname === "/oauth/token") return json({ access_token: accessToken, refresh_token: "fixture-refresh", id_token: jwt({ email, sub: "user", sid: "personal", "https://api.openai.com/auth": { chatgpt_plan_type: "free" } }) });
@@ -94,7 +94,7 @@ try {
   assert.match(protocolLog, /国家 Japan（ID 1001）/);
   assert(protocolLog.includes("[codex-auth-login]") && protocolLog.includes("自动取号"));
   for (const secret of ["Fixture-Password-123!", "JBSWY3DPEHPK3PXP", "fixture-sms-key"]) assert(!protocolLog.includes(secret) && !logs.includes(secret));
-  console.log("REAL_OAUTH_SMS_HTTP_PASS verified saved Web -> same OAuth state -> password+TOTP -> add_phone -> automatic SMSBower purchase/poll/submit -> validated callback/token export; first phone HTTP400 risk rejection -> release and automatic second purchase; password/MFA confirmed; post-OAuth inspection due; no Web relogin or credential logs");
+  console.log("REAL_OAUTH_SMS_HTTP_PASS verified saved Web -> same OAuth state -> password+TOTP -> add_phone -> number-scoped HTTP400 rejection -> release and automatic replacement -> SMSBower poll/submit -> validated callback/token export; password/MFA confirmed; post-OAuth inspection due; no Web relogin or credential logs");
 } catch (error) {
   if (headers) {
     const data = await fetch(base + "/api/jobs", { headers }).then(r => r.json()).catch(() => null);

@@ -65,6 +65,7 @@ import { SmsExpenses } from "./sms-expenses.mjs";
 import { WorkspaceInvitations } from "./workspace-invitations.mjs";
 import { ChildAccountPool } from "./child-account-pool.mjs";
 import { SmsCancellations } from "./sms-cancellations.mjs";
+import { SmsPoolHealth, smsPoolHealthScope } from "./sms-pool-health.mjs";
 import { createProjectUpdates } from "./project-updates.mjs";
 import { OperationsBook, beijingDay, cents } from "./operations-book.mjs";
 import { sampleLedger } from "./operations-finance.mjs";
@@ -199,9 +200,10 @@ export function createConsoleApp(options = {}) {
     "transfer-encoding",
     "upgrade",
   ]);
-  const SMS_POLL_INTERVAL_MS = Number(process.env.SMS_POLL_INTERVAL_MS || process.env.LUBAN_SMS_POLL_INTERVAL_MS || 3_000);
-  const SMS_POLL_TIMEOUT_MS = process.env.SMS_POLL_TIMEOUT_MS || process.env.LUBAN_SMS_POLL_TIMEOUT_MS
-    ? Number(process.env.SMS_POLL_TIMEOUT_MS || process.env.LUBAN_SMS_POLL_TIMEOUT_MS) : null;
+  const SMS_POLL_INTERVAL_MS = readDurationEnv("SMS_POLL_INTERVAL_MS", readDurationEnv("LUBAN_SMS_POLL_INTERVAL_MS", 3_000, 1), 1);
+  const SMS_POLL_TIMEOUT_MS = readDurationEnv("SMS_POLL_TIMEOUT_MS", readDurationEnv("LUBAN_SMS_POLL_TIMEOUT_MS", 120_000, 1), 1);
+  const SMS_FINALIZATION_RESERVE_MS = process.env.NODE_ENV === "test" && Number(process.env.TOSUB2_LOGIN_TIMEOUT_MINUTE_MS) > 0
+    ? Math.max(1, Number(process.env.TOSUB2_LOGIN_TIMEOUT_MINUTE_MS) / 2) : 30_000;
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const TOOL_ROOT = path.resolve(__dirname, "..");
   const WEB_ROOT = options.webRoot ?? path.join(TOOL_ROOT, "web");
@@ -380,7 +382,7 @@ export function createConsoleApp(options = {}) {
   const emailJobLocks = new Map();
   const smsCostWrites = new Map();
   const smsExpenses = new SmsExpenses(book, email => queueSmsCostSync(email));
-  const sharedSmsPools = new Map();
+  const smsPoolHealth = new SmsPoolHealth(path.join(OUTPUT_ROOT, "sms-pool-health.json"));
   const childAccountPool = new ChildAccountPool(path.join(OUTPUT_ROOT, "child-account-pool.json"));
   const workspaceInvitations = new WorkspaceInvitations({
     directory: path.join(OUTPUT_ROOT, "workspace-invitations"), execute: runWorkspaceInvitation,
@@ -4804,7 +4806,8 @@ export function createConsoleApp(options = {}) {
       stopMailPolling(job);
       const automatic = smsProviderSettingsState.settings.autoAcquire === true;
       setStage(job, "phone", job.phoneError
-        ? automatic && !job.smsAutoStopped ? "手机号被拒绝，正在按配置更换手机号" : "短信发送失败，请检查错误后更换手机号或手动重试"
+        ? automatic && job.smsAutoStopped ? `短信发送失败：${job.phoneError}；自动取号已暂停，请稍后或手动处理`
+          : automatic ? "手机号被拒绝，正在按配置更换手机号" : "短信发送失败，请检查错误后更换手机号或手动重试"
         : automatic ? "Codex 需要手机号验证，正在通过接码平台自动取号" : "Codex 需要手机号验证，请输入手机号或使用接码平台取号");
       if (smsScanBase + phoneNumberPromptIndex > (job.smsLastFailurePosition ?? -1)) job.smsAutoRetryReady = true;
       maybeAcquireAutomaticSms(job);
@@ -4825,6 +4828,7 @@ export function createConsoleApp(options = {}) {
     if (sendFailures.length && freshSmsFailure("send", sendFailures.at(-1))) {
       const latest = sendFailures.at(-1);
       job.smsAutoStopped = !shouldReplaceRejectedPhone(latest[2]);
+      if (job.smsAutoStopped) job.smsAutoBlockedRunId = job.runId;
       job.smsAutoRetryReady = smsScanBase + phoneNumberPromptIndex > job.smsLastFailurePosition;
       job.currentPhone = latest[1];
       job.phoneError = friendlyPhoneError(latest[2]);
@@ -4833,7 +4837,7 @@ export function createConsoleApp(options = {}) {
         releaseSmsNumber(job, "error", job.phoneError || "该平台手机号无法接收验证码，请重新取号或手动输入其他手机号");
       }
       setStage(job, "phone", job.smsAutoStopped
-        ? "短信发送失败，自动换号已暂停，请检查错误后手动重试"
+        ? `短信发送失败：${job.phoneError || "需要人工检查"}；自动取号已暂停`
         : `手机号 ${job.currentPhone} 被拒绝，正在按配置更换手机号`);
       maybeAcquireAutomaticSms(job);
     }
@@ -4852,6 +4856,13 @@ export function createConsoleApp(options = {}) {
         "phone_otp",
         job.currentPhone ? `请重新输入发送至 ${job.currentPhone} 的验证码` : "请重新输入手机验证码",
       );
+      if (/suspicious behavior|phone_suspicious_behavior/i.test(validationMessage)) {
+        job.smsAutoStopped = true;
+        job.smsAutoBlockedRunId = job.runId;
+        releaseSmsNumber(job, "error", job.phoneError);
+        setStage(job, "phone_otp", `${job.phoneError}；自动取号已暂停`);
+        return;
+      }
       if (shouldReplaceRejectedPhone(validationMessage)) {
         rememberRejectedSmsPool(job, validationMessage);
         job.smsAutoStopped = false;
@@ -5138,7 +5149,7 @@ export function createConsoleApp(options = {}) {
   function friendlyPhoneError(message) {
     const text = String(message || "");
     if (/voip_phone_disallowed/i.test(text)) return "上游不接受虚拟/VoIP 号码，请更换非虚拟号码";
-    if (/suspicious behavior/i.test(text)) return "该手机号触发了风控，请更换手机号或稍后重试";
+    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return "上游已拒绝并提示号码验证存在风控，自动取号和换号已停止；请稍后再试或联系官方支持";
     if (/too many|rate.?limit|HTTP 429/i.test(text)) return "短信发送过于频繁，请稍后重试或更换手机号";
     if (/already|used|unsupported|invalid phone/i.test(text)) return "该手机号不可用或已被使用，请更换手机号";
     return "短信验证码发送失败，请更换手机号后重试";
@@ -5167,6 +5178,7 @@ export function createConsoleApp(options = {}) {
 
   function friendlyPhoneOtpError(message) {
     const text = String(message || "");
+    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return "上游已拒绝并提示号码验证存在风控，自动取号和换号已停止；请稍后再试或联系官方支持";
     if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return "该手机号已关联停用账号，请更换手机号";
     if (/phone_recently_used|phone number was recently used/i.test(text)) {
       return "该手机号近期已被使用，已停止重复提交，请更换手机号";
@@ -5183,15 +5195,16 @@ export function createConsoleApp(options = {}) {
 
   function shouldReplaceRejectedPhone(message) {
     const text = String(message || "");
+    // A risk-control refusal is not evidence that another purchased number will
+    // work; stop this authorization rather than cycling through more numbers.
+    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return false;
     if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return true;
     // Upstream sometimes uses HTTP 429 for an explicitly number-scoped refusal.
     if (/voip_phone_disallowed|phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use/i.test(text)) return true;
     // Account/session/global throttling is not repaired by buying another number.
     if (/HTTP 429|rate.?limit|too many|account_(?:deactivated|suspended)|invalid_auth|session.*expired/i.test(text)) return false;
-    return /suspicious behavior from phone numbers|phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use|phone.*already.*used|phone.*unsupported|invalid phone|unsupported.*phone/i.test(text);
+    return /phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use|phone.*already.*used|phone.*unsupported|invalid phone|unsupported.*phone/i.test(text);
   }
-
-  function smsPoolScope(key, service) { return crypto.createHash("sha256").update(`${key || ""}\0${String(service).toLowerCase()}`).digest("hex"); }
 
   function queueSmsCostSync(email) {
     const previous = smsCostWrites.get(email) || Promise.resolve();
@@ -5284,12 +5297,9 @@ export function createConsoleApp(options = {}) {
     const result = recordSmsPoolFailure(currentSmsPoolPolicy(job), job.smsOrderRoute, message, limit);
     if (!result) return;
     const route = job.smsOrderRoute;
-    const scope = smsPoolScope(job.smsClient?.apiKey, route.service);
-    const previous = sharedSmsPools.get(scope);
-    const shared = previous && previous.sources?.some(source => jobs.get(source.id)?.runId === source.runId && isActive(jobs.get(source.id)?.status)) ? previous : { policy: createSmsPoolPolicy(scope), sources: [], until: 0 };
-    if (!shared.sources.some(source => source.id === job.id && source.runId === job.runId)) shared.sources.push({ id: job.id, runId: job.runId });
-    recordSmsPoolFailure(shared.policy, route, message, limit); shared.until = Date.now() + 30 * 60_000; sharedSmsPools.set(scope, shared);
-    appendJobLog(job, `[sms-pool] ${route.countryName}（ID ${route.country}）/供应商 ${route.providerId}：本次授权明确拒绝 ${result.count}/${limit} 次；${result.immediate ? "上游禁止 VoIP，立即排除该号池" : result.excluded ? "达到阈值，排除该号池并尝试下一候选" : "未达排除阈值，可继续换号"}。\n`);
+    const scope = smsPoolHealthScope(job.smsClient?.apiKey, route.service);
+    const durable = smsPoolHealth.record(scope, route, message, limit);
+    appendJobLog(job, `[sms-pool] ${route.countryName}（ID ${route.country}）/供应商 ${route.providerId}：本次授权明确拒绝 ${result.count}/${limit} 次；${result.immediate ? "上游禁止 VoIP，立即排除该号池" : result.excluded ? "达到阈值，排除该号池并尝试下一候选" : "未达排除阈值，可继续换号"}${durable?.excluded ? "；已写入跨任务冷却" : ""}。\n`);
   }
 
   function acquireCustomSmsEntry(entries) {
@@ -5330,12 +5340,17 @@ export function createConsoleApp(options = {}) {
     let order, cancellationQueued = false;
     try {
       const policy = smsClient.id === "smsbower" ? currentSmsPoolPolicy(job) : null;
-      const shared = sharedSmsPools.get(smsPoolScope(smsClient.apiKey, config.service || "dr"));
-      const excludedPools = policy ? [...new Set([...excludedSmsPools(policy, smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT),
-        ...(shared?.until > Date.now() && shared.sources?.some(source => jobs.get(source.id)?.runId === source.runId && isActive(jobs.get(source.id)?.status)) ? excludedSmsPools(shared.policy, smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT) : [])])] : [];
+      const healthScope = smsPoolHealthScope(smsClient.apiKey, config.service || "dr");
+      const failureLimit = smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT;
+      const excludedPools = policy ? [...new Set([...excludedSmsPools(policy, failureLimit), ...smsPoolHealth.excluded(healthScope)])] : [];
+      if (policy) await smsPoolHealth.write;
+      const remaining = loginTimeouts.remaining(job);
+      if (remaining !== null && remaining <= SMS_FINALIZATION_RESERVE_MS) {
+        throw httpError(409, "接码剩余时间不足以完成验证与授权收尾，已停止购买新号码");
+      }
       await saveJobMetadata(job);
       if (job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child) throw httpError(409, "任务已离开手机号步骤，未发起取号");
-      order = await smsClient.getNumber({ excludedPools, allowCountryFallback: smsProviderSettingsState.settings.allowCountryFallback });
+      order = await smsClient.getNumber({ excludedPools, poolQuality: policy ? smsPoolHealth.quality(healthScope) : {}, allowCountryFallback: smsProviderSettingsState.settings.allowCountryFallback });
       smsExpenses.track(job, smsClient.id, order, smsProviderSettingsState.settings.usdCnyRate);
       const duplicate = [...jobs.values()].find(other => other !== job && other.smsProviderId === smsClient.id && other.smsNumber === order.number && other.smsOrderId);
       const late = job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child || duplicate;
@@ -5380,7 +5395,7 @@ export function createConsoleApp(options = {}) {
     const attemptKey = `${job.lastOperationAt || job.createdAt}:${job.attempt}`;
     if (!state?.configured || !state.settings.autoAcquire || job.status !== "phone" || !job.child || !job.runId
       || shuttingDown || accountAutomationBlocked(job.email) || job.smsOrderId || job.smsStatus === "requesting"
-      || job.smsReleasePending) return;
+      || job.smsReleasePending || job.smsAutoBlockedRunId === job.runId) return;
     if (job.smsAutoAttemptKey !== attemptKey) {
       job.smsAutoAttemptKey = attemptKey;
       job.smsAutoNumberCount = 0; job.smsAutoStopped = false; job.smsAutoLimitLogged = false;
@@ -5445,13 +5460,21 @@ export function createConsoleApp(options = {}) {
         job.smsOrderId === requestId &&
         job.status === "phone_otp" &&
         job.child &&
-        (SMS_POLL_TIMEOUT_MS === null || Date.now() - startedAt < SMS_POLL_TIMEOUT_MS) &&
+        Date.now() - startedAt < SMS_POLL_TIMEOUT_MS &&
         (loginTimeouts.remaining(job) ?? consoleSettings.current.smsTimeoutMinutes * 60_000) > 0
       ) {
         try {
-          const result = await smsClient.getSms(requestId);
+          // A stalled provider read must not extend this number's wait budget.
+          let requestTimer;
+          const waitMs = Math.max(0, Math.min(SMS_POLL_TIMEOUT_MS - (Date.now() - startedAt), loginTimeouts.remaining(job) ?? Infinity));
+          const result = await Promise.race([
+            smsClient.getSms(requestId),
+            new Promise(resolve => { requestTimer = setTimeout(() => resolve(null), waitMs); }),
+          ]).finally(() => clearTimeout(requestTimer));
           if (job.smsPollToken !== pollToken || job.status !== "phone_otp" || !job.child) return;
+          if (result === null) break;
           if (result.status === "received") {
+            if (smsClient.id === "smsbower" && job.smsOrderRoute?.requestId === requestId) smsPoolHealth.outcome(smsPoolHealthScope(smsClient.apiKey, job.smsOrderRoute.service), job.smsOrderRoute, "received");
             smsExpenses.settle(smsClient.id, requestId, "charged");
             if (job.smsLastSubmittedCode === result.code) {
               job.smsStatus = "error";
@@ -5481,13 +5504,21 @@ export function createConsoleApp(options = {}) {
           job.smsError = `${safeSmsProviderError(error)}，正在自动重试`;
           touch(job);
         }
-        await delay(SMS_POLL_INTERVAL_MS);
+        await delay(Math.max(0, Math.min(SMS_POLL_INTERVAL_MS, SMS_POLL_TIMEOUT_MS - (Date.now() - startedAt))));
       }
 
       if (job.smsPollToken === pollToken && job.status === "phone_otp") {
+        if (smsClient.id === "smsbower" && job.smsOrderRoute?.requestId === requestId) smsPoolHealth.outcome(smsPoolHealthScope(smsClient.apiKey, job.smsOrderRoute.service), job.smsOrderRoute, "timeout");
         job.smsStatus = "error";
         job.smsError = "等待平台短信超时，可以手动输入验证码或更换手机号";
         touch(job);
+        if (smsProviderSettingsState.settings.autoAcquire === true && job.child && !job.smsAutoStopped) {
+          job.smsAutoRetryReady = false;
+          appendJobLog(job, "[sms] 当前号码达到单号等待上限，正在取消订单并自动返回换号步骤。\n");
+          void submitJobInput(job, { action: "change_phone", value: "" }, { preservePhoneError: true }).catch(error => {
+            failJob(job, `无法在接码单号超时后返回换号步骤：${error.message}`);
+          });
+        }
       }
     } finally {
       if (job.smsPollToken === pollToken) {
@@ -5538,6 +5569,7 @@ export function createConsoleApp(options = {}) {
     const requestId = job.smsOrderId;
     const smsClient = job.smsClient;
     if (!requestId || !smsClient) return;
+    if (smsClient.id === "smsbower" && job.smsOrderRoute?.requestId === requestId) smsPoolHealth.outcome(smsPoolHealthScope(smsClient.apiKey, job.smsOrderRoute.service), job.smsOrderRoute, "verified");
     smsExpenses.settle(smsClient.id, requestId, "charged");
     stopSmsPolling(job);
     job.smsOrderId = null;
@@ -5573,6 +5605,7 @@ export function createConsoleApp(options = {}) {
       smsError: null,
       smsPollToken: null,
       smsLastSubmittedCode: null,
+      smsAutoBlockedRunId: null,
     };
   }
 
@@ -12849,6 +12882,7 @@ export function createConsoleApp(options = {}) {
         .map((child) => waitForChildExit(child, 3_000));
       await Promise.allSettled(activeJobs.map((job) => cancelJob(job)));
       await smsCancellations.stop();
+      await smsPoolHealth.write.catch(() => {});
       await workspaceInvitations.stop();
       await Promise.allSettled(smsCostWrites.values());
       await Promise.allSettled([
@@ -12892,6 +12926,7 @@ export function createConsoleApp(options = {}) {
     smsExpenses.open();
     await workspaceInvitations.load();
     await childAccountPool.load(workspaceInvitations.tasks);
+    await smsPoolHealth.load();
     proxyDiagnostics.load(book.db);
     proxyRotation.load(book.db);
     smsProviderSettingsState = await loadSmsSettings(SMS_SETTINGS_PATH);

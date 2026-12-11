@@ -15,7 +15,7 @@ export const SMS_PROVIDER_DEFINITIONS = [
   {
     id: "smsbower",
     name: "SMSBower",
-    description: "指定国家或不限国家，预算内优先 Gold → Silver → Bronze",
+    description: "指定国家或不限国家，预算内按近期验证质量优先，同分 Gold → Silver → Bronze",
     optionsEndpoint: "/api/sms-providers/smsbower/options",
     balanceEndpoint: "/api/sms-providers/smsbower/balance",
     inventoryEndpoint: "/api/sms-providers/smsbower/inventory",

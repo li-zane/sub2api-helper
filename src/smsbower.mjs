@@ -1,4 +1,5 @@
 import { isVirtualSmsPool } from "./sms-pool-policy.mjs";
+import { rankSmsOffersByQuality } from "./sms-pool-health.mjs";
 import { rankedSmsBowerOffers, smsPriceUnits, summarizeSmsBowerOffers } from "./smsbower-ranked.mjs";
 import { smsOrderCost } from "./sms-order-cost.mjs";
 import { SMSBOWER_CURRENCY } from "../web/src/sms-money.mjs";
@@ -139,7 +140,7 @@ export function createSmsBowerClient(options = {}) {
 
     async getNumber(service, country, maxPrice = "", selectionMode = "country", options = {}) {
       if (selectionMode === "country" && isVirtualSmsPool({}, country)) throw new SmsBowerError("所选国家属于虚拟号码池，已直接排除，请更换非虚拟国家或选择不限国家", { code: "VIRTUAL_COUNTRY_EXCLUDED", terminal: true });
-      const offers = await loadOffers(service, country, maxPrice, options.allowCountryFallback ? "global" : selectionMode, options.excludedPools || []);
+      const offers = rankSmsOffersByQuality(await loadOffers(service, country, maxPrice, options.allowCountryFallback ? "global" : selectionMode, options.excludedPools || []), service, options.poolQuality);
       for (const offer of offers) {
         try {
           const order = await purchaseNumber({ service, country: offer.country, maxPrice: offer.price, providerIds: offer.providerId });

@@ -13,6 +13,7 @@ try {
   }
   await new Promise(r => setTimeout(r, 250));
   console.log("[4/5] Phone binding is required");
+  if (email.startsWith("reserve-budget")) await new Promise(r => setTimeout(r, 750));
   await rl.question("Phone number, E.164 format (p=quit): ");
   await rl.question("Phone OTP (r=resend, p=change phone, q=quit): ");
   console.log("[ok] Phone OTP validated");

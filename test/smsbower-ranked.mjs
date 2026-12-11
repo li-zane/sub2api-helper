@@ -72,4 +72,22 @@ await run("decimal boundary never rounds an over-budget quote down", async () =>
   const f = fixture({ offers: [["gold", 3253, "0.018000000001", 10], ["silver", 3328, "0.018", 10]] });
   assert.equal((await f.client.getNumber("dr", "73", "0.018")).rank, "silver");
 });
-console.log(`SMSBOWER_RANKED_PASS ${passed} cases; strict USD cap; Gold>Silver>Bronze; lowest-price within rank; provider pinned; no ambiguous repurchase; paid malformed order retained; metadata failure=no purchase`);
+await run("validated pool quality ranks before catalogue tier", async () => {
+  const f = fixture();
+  const order = await f.client.getNumber("dr", "73", "0.04", "country", { poolQuality: {
+    "dr|73|3253": { verified: 0, failed: 10 }, "dr|73|3328": { verified: 8, failed: 2 },
+  } });
+  assert.equal(order.providerId, "3328"); assert.equal(order.rank, "silver");
+  assert.equal(f.purchases()[0].searchParams.get("maxPrice"), "0.01");
+});
+await run("quality never bypasses budget or blocked pools", async () => {
+  const poolQuality = { "dr|73|3253": { verified: 100, failed: 0 }, "dr|73|3328": { verified: 100, failed: 0 } };
+  const f = fixture();
+  const order = await f.client.getNumber("dr", "73", "0.01", "country", { poolQuality, excludedPools: ["dr|73|3328"] });
+  assert.equal(order.providerId, "3288"); assert.equal(f.purchases().length, 1);
+});
+await run("small and equally scored samples retain tier-price order", async () => {
+  const f = fixture();
+  assert.equal((await f.client.getNumber("dr", "73", "0.04", "country", { poolQuality: { "dr|73|3328": { verified: 2, failed: 0 } } })).providerId, "3253");
+});
+console.log(`SMSBOWER_RANKED_PASS ${passed} cases; strict USD cap; quality before Gold>Silver>Bronze with sufficient samples; lowest-price tie-break; provider pinned; no ambiguous repurchase; paid malformed order retained; metadata failure=no purchase`);
