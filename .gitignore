@@ -29,3 +29,10 @@ release-dist/
 account-login-emails.json
 
 child-account-pool.json
+
+# Local browser captures, release evidence, and scratch work.
+.playwright-cli/
+.tmp/
+output/
+scratch/
+test-results/
