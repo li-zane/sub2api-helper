@@ -6,15 +6,18 @@ import { writePrivateJsonAtomic } from "./account-history.mjs";
 export class WorkspaceInvitations {
   constructor({ directory, execute, onChange }) {
     Object.assign(this, { directory, execute, onChange });
-    this.tasks = new Map(); this.running = new Map(); this.stopped = true;
+    this.tasks = new Map(); this.published = new Map(); this.running = new Map(); this.stopped = true;
   }
   summary(task) {
     if (!task) return null;
-    const { id, jobId, workspaceId, workspaceName, ownerEmail, mode, total, status, error, createdAt, finishedAt, results = [] } = task;
-    return { id, jobId, workspaceId, workspaceName, ownerEmail, mode, total, status, error, createdAt, finishedAt, results,
+    const { id, jobId, workspaceId, workspaceName, ownerEmail, mode, total, requested, shortfall, status, error, createdAt, finishedAt, results = [] } = task;
+    return { id, jobId, workspaceId, workspaceName, ownerEmail, mode, total, requested, shortfall, status, error, createdAt, finishedAt, results,
       invited: results.filter(r => r.invited).length, imported: results.filter(r => r.imported).length };
   }
-  latest(jobId) { return this.summary([...this.tasks.values()].filter(t => t.jobId === jobId).at(-1)); }
+  latest(jobId) {
+    const task = [...this.tasks.values()].filter(t => t.jobId === jobId).at(-1);
+    return task ? this.published.get(task.id) || null : null;
+  }
   async load() {
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     for (const name of (await fs.readdir(this.directory)).filter(n => /^[a-f0-9-]{36}\.json$/.test(n)).sort()) {
@@ -22,12 +25,15 @@ export class WorkspaceInvitations {
       if (task.version !== 1 || task.id + ".json" !== name || !Array.isArray(task.entries)) throw Error("空间邀请任务记录格式错误");
       if (task.status === "running") task.status = "pending";
       this.tasks.set(task.id, task);
+      this.published.set(task.id, this.summary(task));
     }
     this.tasks = new Map([...this.tasks].sort((a, b) => a[1].createdAt.localeCompare(b[1].createdAt)));
   }
   async save(task) {
     await writePrivateJsonAtomic(path.join(this.directory, task.id + ".json"), task);
     await this.onChange?.(this.summary(task));
+    // Publish terminal state only after inventory settlement and metadata commit.
+    this.published.set(task.id, structuredClone(this.summary(task)));
   }
   async submit({ jobId, workspaceId, mode, entries }) {
     if ([...this.tasks.values()].some(t => t.jobId === jobId && ["pending", "running"].includes(t.status))) {

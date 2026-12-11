@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { LoaderCircle, RefreshCw, Trash2, Users } from "lucide-react";
+import { Database, LoaderCircle, RefreshCw, Trash2, Users } from "lucide-react";
+import { ChildAccountPoolDialog } from "./child-account-pool.jsx";
 import { apiFetch } from "./console-request.mjs";
 import { canManageWorkspace, isWorkspaceOwner } from "../../shared/workspace-role.mjs";
 import "./workspace-members.css";
@@ -15,7 +16,9 @@ export function WorkspaceMembers({ token, job, workspaces, readOnlyReason, onBus
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [mode, setMode] = useState("emails");
+  const [mode, setMode] = useState(() => isWorkspaceOwner(workspace) ? "pool" : "emails");
+  const [pool, setPool] = useState(null);
+  const [poolOpen, setPoolOpen] = useState(false);
   const [text, setText] = useState("");
   const [results, setResults] = useState(null);
   const [task, setTask] = useState(job.workspaceInvitation || null);
@@ -27,13 +30,17 @@ export function WorkspaceMembers({ token, job, workspaces, readOnlyReason, onBus
     if (!workspaceId) return;
     setLoading(true); setError("");
     try {
-      const data = await apiFetch(token, `/api/jobs/${job.id}/workspaces/members?workspaceId=${encodeURIComponent(workspaceId)}`);
-      if (sequence === generation.current) setSnapshot(data);
+      const [data, inventory] = await Promise.all([
+        apiFetch(token, `/api/jobs/${job.id}/workspaces/members?workspaceId=${encodeURIComponent(workspaceId)}`),
+        apiFetch(token, "/api/child-account-pool"),
+      ]);
+      if (sequence === generation.current) { setSnapshot(data); setPool(inventory); }
     } catch (e) { if (sequence === generation.current) { setError(e.message); setSnapshot(null); } }
     finally { if (sequence === generation.current) setLoading(false); }
   }
   useEffect(() => {
     setSnapshot(null); setRemoving(null); setResults(null); setText("");
+    setMode(isWorkspaceOwner(workspace) ? "pool" : "emails");
     void load();
     return () => { generation.current++; };
   }, [workspaceId, job.id, token]);
@@ -112,18 +119,25 @@ export function WorkspaceMembers({ token, job, workspaces, readOnlyReason, onBus
     <form onSubmit={e => { e.preventDefault(); void mutate("invite", { mode, text }); }} className="team-invite-form">
       <h4>拉取成员</h4>
       <div className="team-import-modes" role="group" aria-label="拉取成员方式">
-        {[["emails", "仅填邮箱"], ["quick", "快捷导入"]].map(([value, label]) => <label key={value}><input type="radio" name={`team-mode-${job.id}`} value={value} checked={mode === value} disabled={disabled} onChange={() => { setMode(value); setText(""); setResults(null); }} />{label}</label>)}
+        {[...(isWorkspaceOwner(workspace) ? [["pool", "子号池拉取"]] : []), ["emails", "仅填邮箱"], ["quick", "快捷导入"]].map(([value, label]) => <label key={value}><input type="radio" name={`team-mode-${job.id}`} value={value} checked={mode === value} disabled={disabled} onChange={() => { setMode(value); setText(""); setResults(null); }} />{label}</label>)}
       </div>
+      {mode === "pool" ? <>
+        <div className="child-pool-inline"><span>可用子号 <strong>{pool?.counts.available ?? "…"}</strong> · 本次空位 <strong>{snapshot?.seats.available ?? "待核对"}</strong></span>
+          <button type="button" className="selection-text-button" disabled={disabled} onClick={() => setPoolOpen(true)}><Database size={14} />管理子号池</button></div>
+        <p>自动按空位取号并发送邀请，成功后加入账号列表，继续授权并同步号池。库存不足时先拉取可用子号，并显示缺口。</p>
+      </> : <>
       <label htmlFor={`team-input-${job.id}`}>{mode === "quick" ? "账号凭据（每行一个）" : "成员邮箱（每行一个）"}</label>
       <textarea id={`team-input-${job.id}`} value={text} disabled={disabled} onChange={e => setText(e.target.value)} rows={3} autoComplete="off" spellCheck={false} placeholder={mode === "quick" ? "邮箱----密码----2FA 密钥" : "member@example.com"} />
-      <p>{mode === "quick" ? "邀请成功后自动加入账号池，并按任务设置继续登录；成员需接受邀请后加入空间。" : "发送空间邀请，成员接受后加入；此方式只使用邮箱。"}</p>
-      <button type="submit" className="secondary-button compact-btn" disabled={disabled || inviting || loading || !snapshot || !text.trim()} title={readOnlyReason || undefined}>{busy ? <LoaderCircle size={14} className="spin" /> : <Users size={14} />}{mode === "quick" ? "邀请并入池" : "发送邀请"}</button>
+      <p>{mode === "quick" ? "邀请成功后自动加入账号池，并按任务设置继续登录；成员需接受邀请后加入空间。" : "发送空间邀请，成员接受后加入；此方式只使用邮箱。"}</p></>}
+      <button type="submit" className="secondary-button compact-btn" disabled={disabled || inviting || loading || !snapshot || (mode === "pool" ? !pool?.counts.available || !snapshot.seats.available : !text.trim())} title={readOnlyReason || undefined}>{busy ? <LoaderCircle size={14} className="spin" /> : <Users size={14} />}{mode === "pool" ? "拉取并补满" : mode === "quick" ? "邀请并入池" : "发送邀请"}</button>
     </form>
-      {completedResults && <div className="team-invite-results" role="status"><strong>邀请成功 {completedResults.invited}/{completedResults.total ?? completedResults.results.length}{(completedResults.mode || mode) === "quick" ? ` · 已安排自动入池 ${completedResults.imported}` : ""}</strong>
+      {completedResults && <div className="team-invite-results" role="status"><strong>邀请成功 {completedResults.invited}/{completedResults.total ?? completedResults.results.length}{["quick", "pool"].includes(completedResults.mode || mode) ? ` · 已安排自动入池 ${completedResults.imported}` : ""}</strong>
+      {completedResults.shortfall > 0 && <div>子号库存不足，本次少取 {completedResults.shortfall} 个；补充库存后可再次拉取。</div>}
       {completedResults.results.map(r => <div key={r.email}>{r.email} · {r.error || (r.imported ? "已添加子号；按 team 预设继续授权、同步号池" : r.status === "already_member" ? "已是成员" : r.status === "already_invited" ? "已邀请" : "邀请已发送")}</div>)}
     </div>}
-    {inviting && <p role="status"><LoaderCircle size={14} className="spin" />后台邀请中：已处理 {task.results.length}/{task.total}，可关闭窗口继续处理。</p>}
+    {inviting && <p role="status"><LoaderCircle size={14} className="spin" />{task.mode === "pool" && !task.total ? "正在核对席位并分配子号…" : `后台邀请中：已处理 ${task.results.length}/${task.total}，可关闭窗口继续处理。`}</p>}
     {task?.error && <p className="team-members-error" role="alert">{task.error}</p>}
     {error && <p className="team-members-error" role="alert">{error}</p>}
+    {poolOpen && <ChildAccountPoolDialog token={token} onClose={() => { setPoolOpen(false); void load(); }} />}
   </section>;
 }

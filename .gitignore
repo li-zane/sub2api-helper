@@ -27,3 +27,5 @@ credentials/
 .vite/
 release-dist/
 account-login-emails.json
+
+child-account-pool.json

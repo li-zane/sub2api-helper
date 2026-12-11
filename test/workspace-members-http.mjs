@@ -10,6 +10,7 @@ import { workspaceMemberAutoActions } from "../src/workspace-members.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const serve = process.argv.includes("--serve");
+const childPoolMode = process.argv.includes("--child-pool");
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-team-members-"));
 const id = "a9999999-1111-4000-8000-000000000001", workspaceId = "team-fixture";
 const directory = path.join(temp, id), outputPath = path.join(directory, "sub2api-import-oauth.json");
@@ -99,6 +100,74 @@ try {
   if (serve) {
     console.log(`TEAM_MEMBERS_UI_URL=${base}`);
     await new Promise(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); process.stdin.once("data", resolve); });
+  } else if (childPoolMode) {
+    const stock = "/api/child-account-pool";
+    const initial = await api(stock);
+    if (process.argv.includes("--expect-baseline")) {
+      assert.equal(initial.status, 404);
+      console.log("CHILD_POOL_BASELINE status=404; child pool unavailable; existing workspace invitations retained");
+    } else {
+      assert.equal(initial.status, 200);
+      assert.equal((await fetch(base + stock)).status, 403);
+      assert.equal((await api(stock, { text: "invalid@example.test" })).status, 400);
+      const line = email => `${email}----Fixture-Password!----JBSWY3DPEHPK3PXP`;
+      const imported = await api(stock, { text: ["pool1@example.test", "pool2@example.test", "pool3@example.test", "pool4@example.test", "pool1@example.test"].map(line).join("\n") });
+      assert.equal(imported.data.added, 4);
+      assert.equal(imported.data.counts.available, 4);
+      assert(!JSON.stringify(imported.data).includes("Fixture-Password!"));
+      assert(!JSON.stringify(imported.data).includes("JBSWY3DPEHPK3PXP"));
+      assert.equal((await api(stock, { text: line("POOL1@example.test") })).data.added, 0);
+      const filled = await invite({ workspaceId, mode: "pool" });
+      assert.equal(filled.data.status, "completed", JSON.stringify(filled.data));
+      assert.equal(filled.data.total, 3); assert.equal(filled.data.imported, 3); assert.equal(filled.data.shortfall, 0);
+      let snapshot = await api(`${route}/members?workspaceId=${workspaceId}`);
+      assert.equal(snapshot.data.seats.available, 0);
+      assert.equal((await api(stock)).data.counts.used, 3);
+      const childJobs = (await api("/api/jobs")).data.jobs.filter(j => j.teamParentJobId === id);
+      assert.equal(childJobs.length, 3);
+      assert(childJobs.every(j => j.teamWorkspaceId === workspaceId && j.teamPoolUploadStatus));
+      const full = await invite({ workspaceId, mode: "pool" });
+      assert.equal(full.data.status, "failed");
+      assert.equal((await api(stock)).data.counts.available, 1);
+      await api(`${route}/remove-member`, { workspaceId, memberId: "user-0" });
+      await api(`${route}/remove-member`, { workspaceId, memberId: "user-1" });
+      const short = await invite({ workspaceId, mode: "pool" });
+      assert.equal(short.data.total, 1); assert.equal(short.data.requested, 2); assert.equal(short.data.shortfall, 1);
+      assert.equal(short.data.imported, 1);
+      const empty = await invite({ workspaceId, mode: "pool" });
+      assert.equal(empty.data.status, "failed");
+      // Per-address failure keeps the account out of the local account list.
+      await api(stock, { text: line("failure@example.test") });
+      const failed = await invite({ workspaceId, mode: "pool" });
+      assert.equal(failed.data.status, "partial"); assert.equal(failed.data.imported, 0);
+      const failedStock = (await api(stock)).data.entries.find(e => e.email === "failure@example.test");
+      assert.equal(failedStock.status, "failed");
+      assert.equal((await api(stock + "/edit", { id: failedStock.id, action: "retry" })).data.counts.available, 1);
+      assert.equal((await api(stock + "/edit", { id: failedStock.id, action: "delete" })).data.counts.available, 0);
+      const usedId = (await api(stock)).data.entries[0].id;
+      assert.equal((await api(stock + "/edit", { id: usedId, action: "delete" })).status, 409);
+      const deadline = Date.now() + 20_000;
+      let completed;
+      do {
+        completed = (await api("/api/jobs")).data.jobs.filter(j => j.teamParentJobId === id);
+        if (completed.every(j => j.status === "completed" && j.autoTaskStatus === "failed")) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      } while (Date.now() < deadline);
+      assert.equal(completed.length, 4);
+      assert(completed.every(j => j.status === "completed"));
+      assert(completed.every(j => JSON.stringify(j.autoTaskActions) === JSON.stringify(["authorize-codex", "upload"])));
+      assert(completed.every(j => j.teamPoolUploadStatus === "failed" && /尚未配置 Sub2API/.test(j.teamPoolUploadError)));
+      seatsFail = true;
+      await api(stock, { text: line("seats@example.test") });
+      assert.equal((await invite({ workspaceId, mode: "pool" })).data.status, "failed");
+      assert.equal((await api(stock)).data.counts.available, 1);
+      seatsFail = false; role = "account-admin";
+      assert.equal((await invite({ workspaceId, mode: "pool" })).data.status, "failed");
+      assert.equal((await api(stock)).data.counts.available, 1);
+      const disk = JSON.parse(await fs.readFile(path.join(temp, "child-account-pool.json"), "utf8"));
+      assert(disk.entries.filter(e => e.status === "used").every(e => !e.password && !e.totpSecret));
+      console.log("CHILD_POOL_HTTP_PASS authenticated inventory; credential import; auto-fill; automatic child authorization/upload scheduling; full/empty pool; stock shortfall; partial failure; retry/delete; seats/owner checks; credential cleanup");
+    }
   } else {
     assert.equal(isWorkspaceOwner({ structure: "personal", role: "account-owner" }), false);
     assert.equal(isWorkspaceOwner({ structure: "workspace", role: "teamowner" }), true);

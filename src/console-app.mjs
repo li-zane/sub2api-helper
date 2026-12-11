@@ -63,6 +63,7 @@ import { usageRestricted } from "../web/src/codex-eligibility.mjs";
 import { smsOrderLog } from "./sms-order-cost.mjs";
 import { SmsExpenses } from "./sms-expenses.mjs";
 import { WorkspaceInvitations } from "./workspace-invitations.mjs";
+import { ChildAccountPool } from "./child-account-pool.mjs";
 import { SmsCancellations } from "./sms-cancellations.mjs";
 import { createProjectUpdates } from "./project-updates.mjs";
 import { OperationsBook, beijingDay, cents } from "./operations-book.mjs";
@@ -380,9 +381,11 @@ export function createConsoleApp(options = {}) {
   const smsCostWrites = new Map();
   const smsExpenses = new SmsExpenses(book, email => queueSmsCostSync(email));
   const sharedSmsPools = new Map();
+  const childAccountPool = new ChildAccountPool(path.join(OUTPUT_ROOT, "child-account-pool.json"));
   const workspaceInvitations = new WorkspaceInvitations({
     directory: path.join(OUTPUT_ROOT, "workspace-invitations"), execute: runWorkspaceInvitation,
     onChange: async task => {
+      if (task.mode === "pool" && ["completed", "partial", "failed"].includes(task.status)) await childAccountPool.settle(task);
       const parent = jobs.get(task.jobId);
       if (!parent || parent.deleted) return;
       parent.workspaceInvitation = task; touch(parent); await saveJobMetadata(parent);
@@ -1184,6 +1187,23 @@ export function createConsoleApp(options = {}) {
       return;
     }
 
+    if (requestUrl.pathname === "/api/child-account-pool") {
+      if (req.method === "GET") {
+        sendJson(res, 200, childAccountPool.summary()); return;
+      }
+      if (req.method === "POST") {
+        const body = await readJson(req);
+        const entries = parseBatchEntries(body.text);
+        if (entries.some(e => !e.password || !e.totpSecret)) throw httpError(400, "请按 账号----密码----2fa 填写完整子号凭据");
+        const result = await childAccountPool.add(entries, listUniqueJobs().map(j => j.email));
+        sendJson(res, 200, { ...childAccountPool.summary(), ...result }); return;
+      }
+    }
+    if (req.method === "POST" && requestUrl.pathname === "/api/child-account-pool/edit") {
+      const body = await readJson(req);
+      await childAccountPool.edit(body.id, body.action);
+      sendJson(res, 200, childAccountPool.summary()); return;
+    }
     if (req.method === "POST" && requestUrl.pathname === "/api/jobs") {
       const body = await readJson(req);
       const email = String(body.email || "").trim();
@@ -2152,10 +2172,10 @@ export function createConsoleApp(options = {}) {
     }
     if (req.method === "POST" && action === "workspaces/invite") {
       const body = await readJson(req);
-      if (!["emails", "quick"].includes(body.mode)) throw httpError(400, "请选择仅填邮箱或快捷导入");
-      const entries = body.mode === "quick" ? parseBatchEntries(body.text, mailRequestConfig)
+      if (!["emails", "quick", "pool"].includes(body.mode)) throw httpError(400, "请选择仅填邮箱、快捷导入或子号池拉取");
+      const entries = body.mode === "pool" ? [] : body.mode === "quick" ? parseBatchEntries(body.text, mailRequestConfig)
         : [...new Set(String(body.text || "").split(/[\s,;，；]+/).filter(Boolean).map(e => e.toLowerCase()))].map(email => ({ email }));
-      if (!entries.length || entries.length > 50) throw httpError(400, "一次请输入 1 至 50 个成员");
+      if (body.mode !== "pool" && (!entries.length || entries.length > 50)) throw httpError(400, "一次请输入 1 至 50 个成员");
       if (entries.some(e => !isEmail(e.email) || e.email.toLowerCase() === job.email.toLowerCase())) throw httpError(400, "请填写其他成员的有效邮箱");
       if (body.mode === "quick" && entries.some(e => !e.password && !e.totpSecret)) throw httpError(400, "快捷导入请填写完整账号凭据；只有邮箱时请选择仅填邮箱");
       const task = await withEmailJobLock(job.email, async () => {
@@ -5206,6 +5226,16 @@ export function createConsoleApp(options = {}) {
       task.ownerEmail = snapshot.members.find(m => isWorkspaceOwner({ ...m, structure: "workspace" }))?.email || (isWorkspaceOwner(snapshot.workspace) ? job.loginEmail : null);
       task.workspaceName = snapshot.workspace.name;
       const existing = new Map([...snapshot.members, ...snapshot.invites].map(m => [m.email.toLowerCase(), m]));
+      if (task.mode === "pool" && !isWorkspaceOwner(snapshot.workspace)) throw httpError(403, "请使用母号从子号池拉取");
+      if (task.mode === "pool" && !task.entries.length) {
+        if (snapshot.seatsError || snapshot.seats.available === null) throw Error("席位信息未就绪，请刷新后重试");
+        task.entries = await childAccountPool.reserve(task, snapshot.seats.available,
+          [...existing.keys(), ...listUniqueJobs().flatMap(j => accountLoginEmails.emails(j.email))]);
+        task.total = task.entries.length;
+        task.requested = snapshot.seats.available;
+        task.shortfall = Math.max(0, task.requested - task.total);
+        await persist();
+      }
       const needed = task.entries.filter(e => !existing.has(e.email.toLowerCase()) && !task.results.some(r => r.email === e.email && r.invited)).length;
       if (needed && snapshot.seats.available === null) throw Error("席位信息未就绪，请刷新后重试");
       if (needed > snapshot.seats.available) throw Error(`当前可用席位 ${snapshot.seats.available}，本次需要 ${needed} 个席位`);
@@ -5221,13 +5251,16 @@ export function createConsoleApp(options = {}) {
         task.results = [...task.results.filter(r => r.email !== entry.email), outcome]; await persist();
       }
     });
-    if (task.mode === "quick") for (const entry of task.entries) {
+    if (["quick", "pool"].includes(task.mode)) for (const entry of task.entries) {
       if (workspaceInvitations.stopped) return;
       const result = task.results.find(r => r.email === entry.email);
       if (!result?.invited || result.imported) continue;
       try {
         const child = await withEmailJobLock(entry.email, async () => {
           const existing = findJobByEmail(entry.email);
+          if (task.mode === "pool" && existing && (existing.teamParentJobId !== job.id || existing.teamWorkspaceId !== task.workspaceId)) {
+            throw httpError(409, "该子号已存在于其他账号任务，请核对归属后继续");
+          }
           if (existing) return existing;
           const assigned = consoleSettings.current.accountProxyMode === "sub2api" ? (await assignSub2ApiProxies([entry])).get(entry.email.toLowerCase()) : null;
           return startJob(entry.email, { ...entry, assignedProxyId: assigned?.id, teamParentJobId: job.id, teamWorkspaceId: task.workspaceId,
@@ -12858,6 +12891,7 @@ export function createConsoleApp(options = {}) {
     book.open();
     smsExpenses.open();
     await workspaceInvitations.load();
+    await childAccountPool.load(workspaceInvitations.tasks);
     proxyDiagnostics.load(book.db);
     proxyRotation.load(book.db);
     smsProviderSettingsState = await loadSmsSettings(SMS_SETTINGS_PATH);

@@ -100,6 +100,7 @@ import { AnchoredPopover } from "./anchored-popover.jsx";
 import { CustomSelect } from "./custom-select.jsx";
 import { GlobalTooltipProvider } from "./tooltip.jsx";
 
+const ChildAccountPoolDialog = deferredDialog("子号池", () => import("./child-account-pool.jsx").then(m => m.ChildAccountPoolDialog));
 const TaskSettingsDialog = deferredDialog("任务设置", () => import("./task-settings-dialog.jsx").then(m => m.TaskSettingsDialog));
 const ProjectUpdateDialog=deferredDialog("版本与更新",()=>import("./project-update-dialog.jsx").then(m=>m.ProjectUpdateDialog));
 const FinanceDialog=deferredDialog("每日收支",()=>import("./ops-dialogs.jsx").then(m=>m.FinanceDialog));
@@ -162,6 +163,7 @@ function App() {
   const logoutRunningRef = useRef(false);
   const [updatesOpen,setUpdatesOpen]=useState(false);
   const [financeOpen,setFinanceOpen]=useState(false),[chatJob,setChatJob]=useState(null);
+  const [childPoolOpen, setChildPoolOpen] = useState(false);
   const [subscriptionHistoryOpen, setSubscriptionHistoryOpen] = useState(false);
   const [subscriptionHistoryTotal, setSubscriptionHistoryTotal] = useState(null);
   const {
@@ -1803,6 +1805,7 @@ function App() {
           </div>
 
           <div className="topbar-actions">
+            <button type="button" className="secondary-button topbar-action-button" disabled={!token} onClick={() => setChildPoolOpen(true)} aria-haspopup="dialog"><Database size={14} />子号池</button>
             <button
               className="secondary-button topbar-action-button"
               type="button"
@@ -2606,6 +2609,7 @@ function App() {
       {deletingProxy && <ProxyDeleteDialog proxy={deletingProxy} request={proxyDialogRequest}
         onClose={() => setDeletingProxy(null)} onDeleted={acceptProxyDeleted} />}
       {updatesOpen&&<ProjectUpdateDialog request={proxyDialogRequest} onClose={()=>setUpdatesOpen(false)}/>}
+      {childPoolOpen && <ChildAccountPoolDialog token={token} onClose={() => setChildPoolOpen(false)} />}
       {financeOpen&&<FinanceDialog request={proxyDialogRequest} onClose={()=>setFinanceOpen(false)}/>}
       {chatJob&&<ChatDialog key={chatJob.id} job={chatJob} request={proxyDialogRequest} onClose={()=>setChatJob(null)}/>}
       {subscriptionHistoryOpen && (

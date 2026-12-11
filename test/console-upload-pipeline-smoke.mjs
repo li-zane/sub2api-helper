@@ -5,7 +5,8 @@ import os from "node:os";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { seedWebSession } from "./account-web-fixture.mjs";
-const teamChild = process.argv.includes("--team-child");
+const childPool = process.argv.includes("--child-pool");
+const teamChild = process.argv.includes("--team-child") || childPool;
 const parentId = "a9999999-1111-4000-8000-000000000002";
 
 const root = path.resolve(import.meta.dirname, ".."), temp = await fs.mkdtemp(path.join(os.tmpdir(), "helper-upload-pipeline-"));
@@ -81,7 +82,8 @@ try {
   headers = { "x-console-token": b.token, "content-type": "application/json" };
   let id;
   if (teamChild) {
-    const accepted = await api(`/api/jobs/${parentId}/workspaces/invite`, { workspaceId: "team-fixture", mode: "quick", text: "pipeline@example.test----Fixture-Pass-123!----JBSWY3DPEHPK3PXP" });
+    if (childPool) assert.equal((await api("/api/child-account-pool", { text: "pipeline@example.test----Fixture-Pass-123!----JBSWY3DPEHPK3PXP" })).data.added, 1);
+    const accepted = await api(`/api/jobs/${parentId}/workspaces/invite`, { workspaceId: "team-fixture", mode: childPool ? "pool" : "quick", text: "pipeline@example.test----Fixture-Pass-123!----JBSWY3DPEHPK3PXP" });
     assert.equal(accepted.status, 202);
     id = await wait(async () => (await api("/api/jobs")).data.jobs.find(j => j.email === "pipeline@example.test")?.id);
   } else {
@@ -123,6 +125,11 @@ try {
     if (teamChild) {
       assert.equal(final.teamOwnerEmail, "owner@example.test");
       assert.equal(final.teamPoolUploadStatus, "completed");
+      if (childPool) {
+        const inventory = (await api("/api/child-account-pool")).data;
+        assert.equal(inventory.counts.used, 1); assert.equal(inventory.counts.reserved, 0);
+        console.log("CHILD_POOL_UPLOAD_PASS preloaded child automatically authorized and uploaded; teamPoolUploadStatus=completed; exactly one remote pool row");
+      }
       console.log("TEAM_CHILD_PRESET_PASS invited child executes team rotation/upload/detection/cooldown; owner email retained; one pool row");
     }
     assert.equal(creates, 1); assert.equal(rows.length, 1);
