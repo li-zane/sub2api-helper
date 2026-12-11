@@ -1,5 +1,5 @@
 import { overloadFilterValue, fingerprintFilterValue } from "../web/src/codex-status-filter.mjs";
-import { createSmsPoolPolicy, restoreSmsPoolPolicy, normalizeSmsPoolRoute, excludedSmsPools, recordSmsPoolFailure, DEFAULT_SMS_POOL_FAILURE_LIMIT } from "./sms-pool-policy.mjs";
+import { createSmsPoolPolicy, restoreSmsPoolPolicy, normalizeSmsPoolRoute, excludedSmsPools, recordSmsPoolFailure, deferSmsPool, DEFAULT_SMS_POOL_FAILURE_LIMIT } from "./sms-pool-policy.mjs";
 import { generateAccountPassword } from "./account-password.mjs";
 import { appendAccountLogResult, beginAccountLogOperation, finishAccountLogOperation, restoreAccountLogOperation, readAccountLogEntries, markAccountLogSms } from "./account-log-entries.mjs";
 import crypto from "node:crypto";
@@ -60,7 +60,7 @@ import { authOutputStages } from "./auth-output-stage.mjs";
 import { accountRateLimit } from "./account-rate-limit.mjs";
 import { assertWorkspaceOAuthIdentity } from "./workspace-oauth-identity.mjs";
 import { usageRestricted } from "../web/src/codex-eligibility.mjs";
-import { smsOrderLog } from "./sms-order-cost.mjs";
+import { smsOrderLog, smsSelectionLog } from "./sms-order-cost.mjs";
 import { SmsExpenses } from "./sms-expenses.mjs";
 import { WorkspaceInvitations } from "./workspace-invitations.mjs";
 import { ChildAccountPool } from "./child-account-pool.mjs";
@@ -2790,7 +2790,22 @@ export function createConsoleApp(options = {}) {
     const message = entry.phase === "sms"
       ? `SMS_TIMEOUT: 接码超时（${entry.minutes} 分钟），已停止本次尝试并提交号码取消请求，可手动重试`
       : `LOGIN_TIMEOUT: 登录超时（${entry.minutes} 分钟），已停止本次尝试，可手动重试`;
-    const mode = job.runMode || entry.mode;
+    const prompt = entry.phase === "sms" ? "接码超时，已停止任务并提交号码取消请求" : "登录超时，本次尝试已停止";
+    await stopLoginAttempt(job, { mode: job.runMode || entry.mode, message, prompt, logPrefix: "login-timeout" });
+  }
+
+  function stopAutomaticSmsAttempt(job, code, reason) {
+    if (!smsProviderSettingsState.settings.autoAcquire || !job.child || isTerminalStatus(job.status)) return false;
+    job.smsAutoStopped = true;
+    job.smsAutoBlockedRunId = job.runId;
+    void stopLoginAttempt(job, { mode: job.runMode, message: `${code}: ${reason}`,
+      prompt: "接码已停止，本次授权已结束，可检查原因后手动重新授权", smsError: reason, logPrefix: "sms-stop" })
+      .catch(error => appendJobLog(job, `[sms-stop] 任务收尾失败：${error.message}\n`));
+    return true;
+  }
+
+  async function stopLoginAttempt(job, { mode, message, prompt, smsError = null, logPrefix }) {
+    loginTimeouts.stop(job);
     if (job.status === "mfa_otp" || job.awaitingMfa) pauseAutomaticLogin(job, "mfa_failed");
     else if (job.phoneVerificationPending) pauseAutomaticLogin(job, "phone_unverified");
     const child = job.child;
@@ -2804,19 +2819,22 @@ export function createConsoleApp(options = {}) {
     child?.kill("SIGTERM");
     stopMailPolling(job);
     stopSmsPolling(job);
-    releaseSmsNumber(job, "idle");
+    releaseSmsNumber(job, smsError ? "error" : "idle", smsError);
     const mfaPending = job.status === "mfa_otp" || job.awaitingMfa === true;
     job.status = mfaPending ? "mfa_failed" : "failed";
-    job.prompt = entry.phase === "sms" ? "接码超时，已停止任务并提交号码取消请求" : "登录超时，本次尝试已停止";
+    job.prompt = prompt;
     job.lastError = message;
     if (mode === "web_login") job.webLoginError = message;
     if (mode === "totp_setup") job.totpSetupError = message;
     if (mode === "password_add") job.passwordAddError = message;
-    appendJobLog(job, `[login-timeout] ${message}\n`);
+    appendJobLog(job, `[${logPrefix}] ${message}\n`);
     touch(job);
     // Queue cleanup before admitting same-account retries. Other accounts can
     // immediately use the released slot, without waiting on a stalled lock.
-    const finishing = withEmailJobLock(job.email, () => handleChildClose(job, { code: 1, signal: "SIGTERM", mode, runId }));
+    const finishing = withEmailJobLock(job.email, async () => {
+      await saveJobMetadata(job);
+      await handleChildClose(job, { code: 1, signal: "SIGTERM", mode, runId });
+    });
     scheduleQueuedJobs();
     try { await finishing; }
     finally { await reaped; scheduleQueuedJobs(); }
@@ -4838,6 +4856,8 @@ export function createConsoleApp(options = {}) {
       setStage(job, "phone", job.smsAutoStopped
         ? `短信发送失败：${job.phoneError || "需要人工检查"}；自动取号已暂停`
         : `手机号 ${job.currentPhone} 被拒绝，正在按配置更换手机号`);
+      if (job.smsAutoStopped && stopAutomaticSmsAttempt(job,
+        /suspicious behavior|phone_suspicious_behavior/i.test(latest[2]) ? "PHONE_RISK_REJECTED" : "PHONE_SEND_STOPPED", job.phoneError)) return;
       maybeAcquireAutomaticSms(job);
     }
 
@@ -4860,6 +4880,7 @@ export function createConsoleApp(options = {}) {
         job.smsAutoBlockedRunId = job.runId;
         releaseSmsNumber(job, "error", job.phoneError);
         setStage(job, "phone_otp", `${job.phoneError}；自动取号已暂停`);
+        stopAutomaticSmsAttempt(job, "PHONE_RISK_REJECTED", job.phoneError);
         return;
       }
       if (shouldReplaceRejectedPhone(validationMessage)) {
@@ -5298,7 +5319,7 @@ export function createConsoleApp(options = {}) {
     const route = job.smsOrderRoute;
     const scope = smsPoolHealthScope(job.smsClient?.apiKey, route.service);
     const durable = smsPoolHealth.record(scope, route, message, limit);
-    appendJobLog(job, `[sms-pool] ${route.countryName}（ID ${route.country}）/供应商 ${route.providerId}：本次授权明确拒绝 ${result.count}/${limit} 次；${result.immediate ? "上游禁止 VoIP，立即排除该号池" : result.excluded ? "达到阈值，排除该号池并尝试下一候选" : "未达排除阈值，可继续换号"}${durable?.excluded ? "；已写入跨任务冷却" : ""}。\n`);
+    appendJobLog(job, `[sms-pool] ${route.countryName}（ID ${route.country}）/供应商 ${route.providerId}：本次授权明确拒绝 ${result.count}/${limit} 次；${result.immediate ? "上游禁止 VoIP，立即排除该号池" : result.excluded ? "达到阈值，排除该号池并尝试下一候选" : "未达排除阈值，该池后置，下一次优先其他合格号池"}${durable?.excluded ? "；已写入跨任务冷却" : ""}。\n`);
   }
 
   function acquireCustomSmsEntry(entries) {
@@ -5349,7 +5370,11 @@ export function createConsoleApp(options = {}) {
       }
       await saveJobMetadata(job);
       if (job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child) throw httpError(409, "任务已离开手机号步骤，未发起取号");
-      order = await smsClient.getNumber({ excludedPools, poolQuality: policy ? smsPoolHealth.quality(healthScope) : {}, allowCountryFallback: smsProviderSettingsState.settings.allowCountryFallback });
+      order = await smsClient.getNumber({ excludedPools, deferredPools: policy?.deferredPools || [], poolQuality: policy ? smsPoolHealth.quality(healthScope) : {}, allowCountryFallback: smsProviderSettingsState.settings.allowCountryFallback,
+        onSelection: event => {
+          appendJobLog(job, smsSelectionLog(event, job.smsLastSelection));
+          if (event.type === "candidate") job.smsLastSelection = { country: event.country, rank: event.rank, providerId: event.providerId };
+        } });
       smsExpenses.track(job, smsClient.id, order, smsProviderSettingsState.settings.usdCnyRate);
       const duplicate = [...jobs.values()].find(other => other !== job && other.smsProviderId === smsClient.id && other.smsNumber === order.number && other.smsOrderId);
       const late = job.status !== "phone" || !job.child || job.runId !== runId || job.child !== child || duplicate;
@@ -5507,7 +5532,11 @@ export function createConsoleApp(options = {}) {
       }
 
       if (job.smsPollToken === pollToken && job.status === "phone_otp") {
-        if (smsClient.id === "smsbower" && job.smsOrderRoute?.requestId === requestId) smsPoolHealth.outcome(smsPoolHealthScope(smsClient.apiKey, job.smsOrderRoute.service), job.smsOrderRoute, "timeout");
+        if (smsClient.id === "smsbower" && job.smsOrderRoute?.requestId === requestId) {
+          smsPoolHealth.outcome(smsPoolHealthScope(smsClient.apiKey, job.smsOrderRoute.service), job.smsOrderRoute, "timeout");
+          deferSmsPool(currentSmsPoolPolicy(job), job.smsOrderRoute);
+          appendJobLog(job, `[sms-pool] ${job.smsOrderRoute.countryName}（ID ${job.smsOrderRoute.country}）/供应商 ${job.smsOrderRoute.providerId}：无码超时，该池后置；取消完成后优先其他合格号池。\n`);
+        }
         job.smsStatus = "error";
         job.smsError = "等待平台短信超时，可以手动输入验证码或更换手机号";
         touch(job);

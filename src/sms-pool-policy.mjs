@@ -23,7 +23,7 @@ export function normalizeSmsPoolRoute(route) {
 }
 
 export function createSmsPoolPolicy(attemptKey) {
-  return { version: 1, attemptKey, failures: {}, blocked: [], seenOrders: [] };
+  return { version: 1, attemptKey, failures: {}, blocked: [], seenOrders: [], deferredPools: [] };
 }
 
 export function restoreSmsPoolPolicy(value) {
@@ -32,7 +32,23 @@ export function restoreSmsPoolPolicy(value) {
   for (const [key, count] of Object.entries(value.failures)) if (validKey(key) && Number.isSafeInteger(count) && count > 0) result.failures[key] = count;
   result.blocked = [...new Set(value.blocked.filter(validKey))];
   result.seenOrders = [...new Set(value.seenOrders.filter(id => typeof id === "string" && id.length > 0 && id.length <= 128))].slice(-200);
+  result.deferredPools = [...new Set((Array.isArray(value.deferredPools) ? value.deferredPools : Object.keys(result.failures)).filter(validKey))].slice(-1000);
   return result;
+}
+
+export function deferSmsPool(policy, route) {
+  const key = smsPoolKey(route);
+  if (!policy || !key) return null;
+  policy.deferredPools = [...(policy.deferredPools || []).filter(value => value !== key), key].slice(-1000);
+  return key;
+}
+
+export function prioritizeUnfailedSmsPools(offers, service, deferredPools = []) {
+  const positions = new Map((Array.isArray(deferredPools) ? deferredPools : []).filter(validKey).map((key, index) => [key, index]));
+  // Keep the quality/rank/price order among untried pools. Once every eligible
+  // pool failed, revisit the oldest failed pool before the most recent one.
+  const position = offer => positions.get(smsPoolKey({ ...offer, service })) ?? -1;
+  return [...offers].sort((a, b) => position(a) - position(b));
 }
 
 export function excludedSmsPools(policy, limit = DEFAULT_SMS_POOL_FAILURE_LIMIT) {
@@ -47,6 +63,7 @@ export function recordSmsPoolFailure(policy, route, message, limit = DEFAULT_SMS
   if (!key || !order || policy.seenOrders.includes(order)) return null;
   excludedSmsPools(policy, limit);
   policy.seenOrders = [...policy.seenOrders, order].slice(-200);
+  deferSmsPool(policy, route);
   const count = policy.failures[key] = (policy.failures[key] || 0) + 1;
   const immediate = /voip_phone_disallowed/i.test(String(message || ""));
   if (immediate && !policy.blocked.includes(key)) policy.blocked.push(key);

@@ -10,15 +10,15 @@ try {
   assert.equal(emptySmsSettings().autoAcquire, false);
   assert.equal(emptySmsSettings().maxAutoNumbers, 3);
   assert.equal(normalizeSmsSettings(settings).maxAutoNumbers, 3);
-  for (const maxAutoNumbers of [0, 11, 1.5, "3", false]) assert.throws(() => normalizeSmsSettings({ ...settings, maxAutoNumbers }));
-  assert.equal(normalizeSmsSettings({ ...settings, maxAutoNumbers: 2 }).maxAutoNumbers, 2);
+  for (const maxAutoNumbers of [0, -1, 1.5, "3", false, Infinity, Number.MAX_SAFE_INTEGER + 1]) assert.throws(() => normalizeSmsSettings({ ...settings, maxAutoNumbers }));
+  for (const maxAutoNumbers of [2, 11, 25, 100]) assert.equal(normalizeSmsSettings({ ...settings, maxAutoNumbers }).maxAutoNumbers, maxAutoNumbers);
   assert.match(oauthErrorMessage("CODEX_AUTH_LOGIN_REQUIRED: web session is missing or expired"), /Codex 要求继续账号身份验证/);
   assert.equal(oauthErrorMessage(null), null);
   assert.equal(oauthErrorMessage("SESSION_TOKEN_EXPIRED: real Web failure"), "SESSION_TOKEN_EXPIRED: real Web failure");
   assert.equal((await loadSmsSettings(file)).configured, false);
   assert.equal(normalizeSmsSettings({ ...settings, autoAcquire: undefined }).autoAcquire, false);
   for (const bad of [null, [], { ...settings, autoAcquire: "true" }, { ...settings, selectedProviderId: "bad" }, { ...settings, configs: { smsbower: { apiKey: "short" } } }]) assert.throws(() => normalizeSmsSettings(bad));
-  const saved = await saveSmsSettings(file, settings); assert(!saved.configs.ignored);
+  const saved = await saveSmsSettings(file, { ...settings, maxAutoNumbers: 25 }); assert(!saved.configs.ignored);
   assert.deepEqual((await loadSmsSettings(file)).settings, saved);
   if (process.platform !== "win32") assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   const before = await fs.readFile(file, "utf8"); await assert.rejects(saveSmsSettings(file, { ...settings, autoAcquire: "true" })); assert.equal(await fs.readFile(file, "utf8"), before);

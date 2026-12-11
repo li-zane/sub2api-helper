@@ -42,18 +42,25 @@ async function stop() { if (child?.exitCode === null) { const done = new Promise
 try {
   await start(); assert.equal((await api("/api/sms-provider-settings")).data.settings.maxFailuresPerPool, 2); assert.equal((await settings()).status, 200);
   let before = buys.length, id = await create("pool-two"); await waitJob(id, j => j.status === "completed");
-  assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3243", "3253"], "two rejections must advance to the next pool");
-  const m = await metadata(id); assert.equal(m.sms_pool_policy.failures["dr|73|3243"], 2); assert(!JSON.stringify(m.sms_pool_policy).includes("fixture-sms-key"));
-  const history = (await api(`/api/jobs/${id}/logs`)).data.logs; assert.match(history, /明确拒绝 2\/2 次；达到阈值/);
-  await settings(1, "global", 8, false); before = buys.length; id = await create("pool-one"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3253", "3253"], "prior task cooldown must remain active");
+  assert.deepEqual(buys.slice(before).map(o => [o.country, o.providerId]), [["73", "3243"], ["73", "3253"], ["1001", "3253"]], "each failed pool must yield to an unfailed pool before threshold");
+  const m = await metadata(id); assert.equal(m.sms_pool_policy.failures["dr|73|3243"], 1); assert(!JSON.stringify(m.sms_pool_policy).includes("fixture-sms-key"));
+  const history = (await api(`/api/jobs/${id}/logs`)).data.logs; assert.match(history, /该池后置/); assert.match(history, /国家切换/);
+  await settings(1, "global", 8, false); before = buys.length; id = await create("pool-one"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"], "shared history must count toward durable cooldown");
   await settings(10); before = buys.length; id = await create("pool-voip"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]); assert.match((await api(`/api/jobs/${id}/logs`)).data.logs, /上游禁止 VoIP，立即排除/);
-  await settings(2); before = buys.length; id = await create("pool-duplicate"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3243"]); assert.equal((await metadata(id)).sms_pool_policy.failures["dr|73|3243"], 1);
+  await settings(2); before = buys.length; id = await create("pool-duplicate"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]); assert.equal((await metadata(id)).sms_pool_policy.failures["dr|73|3243"], 1);
   await settings(1); before = buys.length; id = await create("pool-otp"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]);
   for (const prefix of ["pool-rate", "pool-wrong"]) { before = buys.length; id = await create(prefix); await waitJob(id, j => j.smsStatus === "error"); await new Promise(r => setTimeout(r, 150)); assert.equal(buys.length - before, 1); assert.deepEqual((await metadata(id)).sms_pool_policy.failures, {}); await api(`/api/jobs/${id}/cancel`, {}); }
   single = true; await settings(1, "country"); before = buys.length; id = await create("pool-fixed"); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 1); assert(buys.slice(before).every(o => o.country === "73"));
   const manual = await api(`/api/jobs/${id}/sms-number`, { providerId: "smsbower", config: config("country") }); assert.equal(manual.status, 502); assert.equal(buys.length - before, 1, "manual take-number bypassed current task exclusions");
   await api(`/api/jobs/${id}/cancel`, {}); before = buys.length; assert.equal((await api(`/api/jobs/${id}/retry`, {})).status, 200); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 0, "new authorization must preserve the durable pool cooldown"); await api(`/api/jobs/${id}/cancel`, {});
   single = false; await settings(10, "global", 2); before = buys.length; id = await create("pool-all"); await waitJob(id, j => /上限 2 次/.test(j.prompt || "")); assert.equal(buys.length - before, 2); await api(`/api/jobs/${id}/cancel`, {});
+  await settings(2, "global", 8); before = buys.length; id = await create("pool-all-tiers");
+  await waitJob(id, j => /上限 8 次/.test(j.prompt || ""));
+  assert.deepEqual(buys.slice(before).map(o => [o.country, o.providerId]), [["73", "3243"], ["73", "3253"], ["1001", "3253"], ["73", "3328"], ["1001", "3328"], ["33", "3288"], ["1001", "3288"], ["73", "3243"]], "upstream ordinary refusals must traverse countries and tiers before repeat");
+  assert.equal((await metadata(id)).sms_pool_policy.failures["dr|73|3243"], 2);
+  const tierHistory = (await api(`/api/jobs/${id}/logs`)).data.logs;
+  assert.match(tierHistory, /等级 silver/); assert.match(tierHistory, /等级 bronze/); assert.match(tierHistory, /国家切换/); assert.match(tierHistory, /明确拒绝 2\/2 次；达到阈值/);
+  await api(`/api/jobs/${id}/cancel`, {});
   await api("/api/sms-provider-settings", { settings: { selectedProviderId: "smsbower", autoAcquire: false, maxFailuresPerPool: 10, configs: { smsbower: config("global") } } });
   before = buys.length; id = await create("pool-voip-manual"); await waitJob(id, j => j.status === "phone");
   assert.equal((await api(`/api/jobs/${id}/input`, { action: "phone", value: "+12025550123" })).status, 200);

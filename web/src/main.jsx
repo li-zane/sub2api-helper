@@ -2774,10 +2774,10 @@ function App() {
             </label>
             <label className="settings-field">
               <span>每次授权自动取号上限（含首次）</span>
-              <input type="number" min="1" max="10" step="1" value={smsSettingsDraft.maxAutoNumbers ?? 3}
+              <input type="number" min="1" step="1" value={smsSettingsDraft.maxAutoNumbers ?? 3}
                 disabled={smsSettingsSaving || !smsSettingsDraft.autoAcquire}
                 onChange={event => setSmsSettingsDraft(current => ({ ...current, maxAutoNumbers: event.target.value === "" ? "" : Number(event.target.value) }))} />
-              <small>手机号被风控或已被使用时自动换号；达到上限或平台取号失败时停止。</small>
+              <small>上限可自定义为正整数；号码已被使用时按配置换号，明确风控拒绝会结束本次自动授权。</small>
             </label>
             {draftSmsProvider.id === "smsbower" && <label className="settings-field">
               <span>单个号池失败排除阈值</span>

@@ -1,6 +1,6 @@
 import { withRankedFixture } from "./smsbower-ranked-fixture.mjs";
 import assert from "node:assert/strict";
-import { smsOrderCost, smsOrderLog } from "../src/sms-order-cost.mjs";
+import { smsOrderCost, smsOrderLog, smsSelectionLog } from "../src/sms-order-cost.mjs";
 import { createSmsBowerClient } from "../src/smsbower.mjs";
 import { createLubanSmsClient } from "../src/luban-sms.mjs";
 assert.deepEqual(smsOrderCost("0.004",840),{amount:"0.004",currency:"USD"});
@@ -16,6 +16,11 @@ const order=await client.getNumber("dr","1001","0.42");
 assert.deepEqual(actions,["getNumberV2"]);assert.deepEqual(order.cost,{amount:"0.18",currency:"USD"});
 const line=smsOrderLog("SMSBower",{...order,apiKey:"fixture-private-key"},{maxPrice:"0.42"});
 assert.match(line,/手机号 \+12025550123/);assert.match(line,/金额 0\.18 USD/);assert.match(line,/价格上限 0\.42（非实际金额）/);assert(!line.includes("fixture-private-key"));
+assert.match(line,/等级 gold.*国家 Japan（ID 1001）/);
+const selection = { type: "candidate", country: "73", countryName: "Brazil\nforged", rank: "silver", providerId: "3328", price: "0.01", index: 2, count: 5, apiKey: "private-key" };
+const selectionLine = smsSelectionLog(selection, { country: "1001", rank: "gold", providerId: "3253" });
+assert.match(selectionLine,/国家 Brazil forged（ID 73）；等级 silver；供应商 3328/);
+assert.match(selectionLine,/国家切换，等级切换，供应商切换/);assert(!selectionLine.includes("private-key"));
 actions=[];
 const legacy=createSmsBowerClient({apiKey:"fixture-private-key",fetchImpl:withRankedFixture(async url=>{
   const action=new URL(url).searchParams.get("action");actions.push(action);return new Response(action==="getNumberV2"?"BAD_ACTION":"ACCESS_NUMBER:legacy-1:12025550123");

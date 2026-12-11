@@ -1,4 +1,4 @@
-import { isVirtualSmsPool } from "./sms-pool-policy.mjs";
+import { isVirtualSmsPool, prioritizeUnfailedSmsPools, smsPoolKey } from "./sms-pool-policy.mjs";
 import { rankSmsOffersByQuality } from "./sms-pool-health.mjs";
 import { rankedSmsBowerOffers, smsPriceUnits, summarizeSmsBowerOffers } from "./smsbower-ranked.mjs";
 import { smsOrderCost } from "./sms-order-cost.mjs";
@@ -140,8 +140,13 @@ export function createSmsBowerClient(options = {}) {
 
     async getNumber(service, country, maxPrice = "", selectionMode = "country", options = {}) {
       if (selectionMode === "country" && isVirtualSmsPool({}, country)) throw new SmsBowerError("所选国家属于虚拟号码池，已直接排除，请更换非虚拟国家或选择不限国家", { code: "VIRTUAL_COUNTRY_EXCLUDED", terminal: true });
-      const offers = rankSmsOffersByQuality(await loadOffers(service, country, maxPrice, options.allowCountryFallback ? "global" : selectionMode, options.excludedPools || []), service, options.poolQuality);
-      for (const offer of offers) {
+      const offers = prioritizeUnfailedSmsPools(rankSmsOffersByQuality(await loadOffers(service, country, maxPrice, options.allowCountryFallback ? "global" : selectionMode, options.excludedPools || []), service, options.poolQuality), service, options.deferredPools);
+      const deferred = new Set(options.deferredPools || []);
+      const mode = options.allowCountryFallback ? "global" : selectionMode;
+      options.onSelection?.({ type: "plan", mode, count: offers.length, countryCount: new Set(offers.map(offer => offer.country)).size, deferredCount: offers.filter(offer => deferred.has(smsPoolKey({ ...offer, service }))).length,
+        byRank: Object.fromEntries(["gold", "silver", "bronze"].map(rank => [rank, offers.filter(offer => offer.rank === rank).length])) });
+      for (const [index, offer] of offers.entries()) {
+        options.onSelection?.({ ...offer, type: "candidate", mode, index: index + 1, count: offers.length, deferred: deferred.has(smsPoolKey({ ...offer, service })) });
         try {
           const order = await purchaseNumber({ service, country: offer.country, maxPrice: offer.price, providerIds: offer.providerId });
           return { ...order, providerId: offer.providerId, rank: offer.rank, quotedPrice: offer.price, country: offer.country, countryName: offer.countryName };
@@ -149,6 +154,7 @@ export function createSmsBowerClient(options = {}) {
           if (error.smsOrder) error.smsOrder = { ...error.smsOrder, providerId: offer.providerId, rank: offer.rank, quotedPrice: offer.price, country: offer.country, countryName: offer.countryName };
           // Only an explicit no-stock response proves that no paid order exists.
           if (error.code !== "NO_NUMBERS" || error.smsOrder) throw error;
+          options.onSelection?.({ type: "no_stock", mode, ...offer });
         }
       }
       throw new SmsBowerError("所选范围价格上限内没有可用的非虚拟 Gold / Silver / Bronze 号码（已跳过被排除的号池）", { code: "NO_NUMBERS", terminal: true });

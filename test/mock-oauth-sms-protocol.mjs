@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import readline from "node:readline/promises";
 const arg = key => process.argv[process.argv.indexOf(key) + 1];
 const email = arg("--email"), output = arg("--sub2api-out"), rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+if (process.env.SMS_STOP_TRACE) await fs.appendFile(process.env.SMS_STOP_TRACE, JSON.stringify({ email, pid: process.pid }) + "\n");
 await run();
 async function run() {
 try {

@@ -12,7 +12,7 @@ export function normalizeSmsSettings(value, { validate = true } = {}) {
   if (!definition) throw new Error("请选择接码平台");
   if (value.autoAcquire !== undefined && typeof value.autoAcquire !== "boolean") throw new Error("自动取号开关必须为布尔值");
   const maxAutoNumbers = value.maxAutoNumbers ?? 3;
-  if (!Number.isInteger(maxAutoNumbers) || maxAutoNumbers < 1 || maxAutoNumbers > 10) throw new Error("自动取号上限必须为 1 到 10 的整数");
+  if (!Number.isSafeInteger(maxAutoNumbers) || maxAutoNumbers < 1) throw new Error("自动取号上限必须为正整数");
   const maxFailuresPerPool = value.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT;
   if (!Number.isInteger(maxFailuresPerPool) || maxFailuresPerPool < 1 || maxFailuresPerPool > 10) throw new Error("单个号池失败排除阈值必须为 1 到 10 的整数");
   const usdCnyRate = normalizeSmsExchangeRate(value.usdCnyRate);

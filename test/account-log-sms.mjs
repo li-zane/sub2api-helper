@@ -26,5 +26,6 @@ try {
   const safe = splitSmsPhoneHighlights(xss); assert.equal(safe.map(p => p.text).join(""), xss); assert.deepEqual(safe.filter(p => p.phone).map(p => p.text), ["+12025550123"]);
   assert.equal(splitSmsPhoneHighlights('"phone_number":"5511999999999"')[1].text, "5511999999999");
   assert(!hasSmsActivity("[mfa] TOTP verification accepted; email OTP pending")); assert(hasSmsActivity('> POST https://auth.openai.com/api/accounts/add-phone/send')); assert(hasSmsActivity('> POST https://auth.openai.com/api/accounts/phone-otp/validate'));
+  for (const prefix of ["sms-select", "sms-stop", "sms-pool"]) assert(hasSmsActivity(`[${prefix}] selection result`));
   console.log("ACCOUNT_LOG_SMS_PASS persisted/live/historical SMS tags; no email/TOTP false tag; actual-phone-only highlights; OTP/time/IDs plain; exact text/XSS-safe rendering");
 } finally { assert(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep)); await fs.rm(root, { recursive: true, force: true }); }

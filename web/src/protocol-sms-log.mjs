@@ -1,5 +1,5 @@
 export function hasSmsActivity(text) {
-  return /\[(?:sms(?:-order)?|phone(?:-otp)?)\]|\/(?:add-phone\/send|phone-otp\/validate)(?:[?\s"']|$)|Enter phone number|手机号验证|手机验证/i.test(String(text || ""));
+  return /\[(?:sms(?:-order|-select|-stop|-pool)?|phone(?:-otp)?)\]|\/(?:add-phone\/send|phone-otp\/validate)(?:[?\s"']|$)|Enter phone number|手机号验证|手机验证/i.test(String(text || ""));
 }
 
 // Render as React text nodes, never HTML. Only explicitly labelled phone

@@ -21,6 +21,28 @@ await run("global mode chooses Gold across countries instead of saved country", 
   assert.equal(order.providerId, "3243"); assert.equal(order.country, "73"); assert.equal(order.countryName, "Brazil"); assert.equal(f.provider.serviceLabel, "不限国家");
   assert.match(smsOrderLog("SMSBower", order), /国家 Brazil（ID 73）/);
 });
+await run("global purchased failure tries every eligible pool including lower ranks before repeat", async () => {
+  const f = fixture({ selectionMode: "global" }), deferredPools = [], seen = [];
+  for (let i = 0; i < 8; i++) {
+    const order = await f.provider.getNumber({ deferredPools });
+    const key = `dr|${order.country}|${order.providerId}`;
+    seen.push([order.country, order.rank, order.providerId]);
+    const previous = deferredPools.indexOf(key); if (previous >= 0) deferredPools.splice(previous, 1);
+    deferredPools.push(key);
+  }
+  assert.deepEqual(seen, [
+    ["73", "gold", "3243"], ["73", "gold", "3253"], ["1001", "gold", "3253"],
+    ["73", "silver", "3328"], ["1001", "silver", "3328"], ["33", "bronze", "3288"], ["1001", "bronze", "3288"], ["73", "gold", "3243"],
+  ]);
+  assert(f.buys().every(u => Number(u.searchParams.get("maxPrice")) <= 0.04));
+});
+await run("fixed country failures advance tier without crossing country or budget", async () => {
+  const f = fixture({ selectionMode: "country" });
+  const order = await f.provider.getNumber({ deferredPools: ["dr|1001|3253"] });
+  assert.equal(order.country, "1001"); assert.equal(order.rank, "silver");
+  const capped = fixture({ selectionMode: "global", maxPrice: "0.01" });
+  assert.equal((await capped.provider.getNumber({ deferredPools: ["dr|73|3328"] })).rank, "bronze");
+});
 await run("default/legacy mode remains country-scoped", async () => {
   const f = fixture(), order = await f.provider.getNumber(); assert.equal(order.country, "1001"); assert.equal(order.providerId, "3253"); assert.equal(order.countryName, "Japan");
   assert.equal(f.calls.find(u => u.searchParams.get("action") === "getPricesV3").searchParams.get("country"), "1001");
@@ -42,6 +64,20 @@ await run("out of stock fixed country cannot cross border", async () => {
 await run("global no-stock fallback exhausts Gold before Silver", async () => {
   const f = fixture({ selectionMode: "global", purchase: u => new Response(u.searchParams.get("providerIds") === "3328" ? "ACCESS_NUMBER:paid:5511999999999" : "NO_NUMBERS") });
   const order = await f.provider.getNumber(); assert.equal(order.rank, "silver"); assert.deepEqual(f.buys().map(u => [u.searchParams.get("country"), u.searchParams.get("providerIds")]), [["73", "3243"], ["73", "3253"], ["1001", "3253"], ["73", "3328"]]);
+});
+await run("global selection logs actual countries, tiers, and no-stock fallback", async () => {
+  const events = [];
+  const f = fixture({ selectionMode: "global", purchase: u => new Response(u.searchParams.get("providerIds") === "3288" ? "ACCESS_NUMBER:paid:5511999999999" : "NO_NUMBERS") });
+  const order = await f.provider.getNumber({ onSelection: event => events.push(event) });
+  assert.equal(order.rank, "bronze");
+  assert.deepEqual(events.filter(e => e.type === "candidate").map(e => [e.country, e.rank]), [
+    ["73", "gold"], ["73", "gold"], ["1001", "gold"], ["73", "silver"], ["1001", "silver"], ["33", "bronze"],
+  ]);
+  assert.equal(events.filter(e => e.type === "no_stock").length, 5);
+  assert.equal(events[0].mode, "global"); assert.equal(events[0].countryCount, 3);
+  assert(events.filter(e => e.type === "candidate").every(e => e.count === 7), "candidate index denominator must use candidate count, not supplier stock");
+  assert.deepEqual(events[0].byRank, { gold: 3, silver: 2, bronze: 2 });
+  assert.match(smsOrderLog("SMSBower", order), /等级 bronze.*国家 Colombia（ID 33）/);
 });
 await run("estimate snapshot not reused for purchases", async () => {
   const f = fixture({ selectionMode: "global" }); await f.provider.estimateNumberAvailability(); f.prices[73].dr[3243].price = "0.05"; const order = await f.provider.getNumber(); assert.equal(order.providerId, "3253"); assert.equal(order.country, "73"); assert.equal(f.calls.filter(u => u.searchParams.get("action") === "getPricesV3").length, 2);

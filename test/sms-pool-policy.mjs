@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { smsBowerModesFixture } from "./smsbower-modes-fixture.mjs";
-import { createSmsPoolPolicy, restoreSmsPoolPolicy, excludedSmsPools, recordSmsPoolFailure, isVirtualSmsPool, smsPoolKey, normalizeSmsPoolRoute } from "../src/sms-pool-policy.mjs";
+import { createSmsPoolPolicy, restoreSmsPoolPolicy, excludedSmsPools, recordSmsPoolFailure, deferSmsPool, prioritizeUnfailedSmsPools, isVirtualSmsPool, smsPoolKey, normalizeSmsPoolRoute } from "../src/sms-pool-policy.mjs";
 import { normalizeSmsSettings, emptySmsSettings } from "../src/sms-settings.mjs";
 const { createSmsProvider } = await import(process.env.SMS_POOL_SOURCE ? pathToFileURL(process.env.SMS_POOL_SOURCE).href : "../src/sms-providers.mjs");
 let passed = 0; const run = async (name, fn) => { await fn(); passed++; };
@@ -71,5 +71,21 @@ await run("settings default2 strict1to10 and legacy migration", async () => {
   const old = { selectedProviderId: "smsbower", autoAcquire: true, maxAutoNumbers: 8, configs: { smsbower: config } }; assert.equal(normalizeSmsSettings(old).maxFailuresPerPool, 2); assert.equal(normalizeSmsSettings(old).maxAutoNumbers, 8);
   for (const v of [0, 11, 1.5, "2", false, ""]) assert.throws(() => normalizeSmsSettings({ ...old, maxFailuresPerPool: v }), /阈值/);
   for (const v of [1, 3, 10]) assert.equal(normalizeSmsSettings({ ...old, maxFailuresPerPool: v }).maxFailuresPerPool, v);
+});
+await run("ordinary failure immediately defers pool before cooldown threshold", async () => {
+  const policy = createSmsPoolPolicy("attempt"), route = { country: "73", providerId: "3243", requestId: "one" };
+  assert.equal(recordSmsPoolFailure(policy, route, "invalid phone", 2).excluded, false);
+  assert.deepEqual(policy.deferredPools, ["dr|73|3243"]);
+  const offers = [{ country: "73", providerId: "3243" }, { country: "1001", providerId: "3253" }, { country: "73", providerId: "3328" }];
+  assert.deepEqual(prioritizeUnfailedSmsPools(offers, "dr", policy.deferredPools), [offers[1], offers[2], offers[0]]);
+  deferSmsPool(policy, { country: "1001", providerId: "3253" });
+  deferSmsPool(policy, { country: "73", providerId: "3328" });
+  deferSmsPool(policy, route);
+  assert.deepEqual(prioritizeUnfailedSmsPools(offers, "dr", policy.deferredPools), [offers[1], offers[2], offers[0]], "all failed pools revisit oldest first");
+  const restored = restoreSmsPoolPolicy(JSON.parse(JSON.stringify(policy)));
+  assert.deepEqual(restored.deferredPools, policy.deferredPools);
+  delete restored.deferredPools;
+  assert.deepEqual(restoreSmsPoolPolicy(restored).deferredPools, ["dr|73|3243"], "legacy failure history seeds deferral");
+  assert.deepEqual(prioritizeUnfailedSmsPools(offers, "ot", policy.deferredPools), offers, "deferral remains service scoped");
 });
 console.log(`SMS_POOL_POLICY_PASS ${passed} cases; virtual excluded before purchase/estimate/options; scoped failure threshold; VoIP immediate; dedupe; checkpoint; strict setting migration`);
