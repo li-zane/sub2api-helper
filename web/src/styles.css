@@ -4416,6 +4416,16 @@ dialog.batch-dialog::backdrop {
   box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14);
 }
 
+.batch-account-details { min-width: 0; margin: 20px 0 0; padding: 16px 0 0; border: 0; border-top: 1px solid var(--line); }
+.batch-account-details legend { padding: 0 8px 0 0; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.batch-account-details legend span { margin-left: 4px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.batch-account-details > p, .batch-price-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.batch-details-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.batch-details-grid .settings-field { margin: 0; min-width: 0; }
+.batch-details-grid input, .batch-details-grid select { min-width: 0; width: 100%; }
+.batch-price-note { grid-column: 1 / -1; margin: -4px 0 0; }
+@media (max-width: 520px) { .batch-details-grid { grid-template-columns: minmax(0, 1fr); } }
+
 .settings-field > div {
   display: flex;
   align-items: center;

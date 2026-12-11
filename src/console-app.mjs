@@ -80,6 +80,7 @@ import { UsageSnapshots, usageSnapshotKey } from "./usage-snapshots.mjs";
 import { SubscriptionHistory } from "./subscription-history.mjs";
 import { createSubscriptionHistorySync } from "./subscription-history-sync.mjs";
 import { normalizeAccountCost, restoredAccountCost } from "../shared/account-pricing.mjs";
+import { prepareBatchAccountDetails } from "../shared/batch-account-details.mjs";
 import { TAG_OPTION_KEYS, readAccountTags, patchAccountTags, writeAccountTags } from "../shared/account-tags.mjs";
 import { DEFAULT_FINGERPRINT_POOL_POLICY, FINGERPRINT_POOL_FIELDS, FINGERPRINT_POOL_TIERS, fingerprintPoolNumber, fingerprintPoolTierValues, isLegacyFingerprintConcurrency } from "../shared/fingerprint-pool-policy.mjs";
 import { createAccountTagCatalog } from "./account-tag-catalog.mjs";
@@ -1251,7 +1252,14 @@ export function createConsoleApp(options = {}) {
 
     if (req.method === "POST" && requestUrl.pathname === "/api/jobs/batch") {
       const body = await readJson(req);
-      const entries = parseBatchEntries(body.text, mailRequestConfig);
+      let entries;
+      try {
+        entries = prepareBatchAccountDetails(parseBatchEntries(body.text, mailRequestConfig), body, findJobByEmail);
+        for (const entry of entries) {
+          if (Object.hasOwn(entry, "remark")) entry.remark = normalizeAccountRemark(entry.remark);
+          if (Object.hasOwn(entry, "accountCostCny")) validateAccountCostFloor(entry.email, entry.accountCostCny);
+        }
+      } catch (error) { throw httpError(400, error.message); }
       const requestedProxyUrl = String(body.proxyUrl || "").trim() ? normalizeProxyUrl(body.proxyUrl) : null;
       const assignmentEntries = entries
         .map((entry) => {
@@ -1270,7 +1278,9 @@ export function createConsoleApp(options = {}) {
             existing.proxyUrl = assignedProxy.url;
           }
           await updateJobCredentials(existing, entry, { proxyUrl: assignedProxy?.url || proxyUrl || existing.proxyUrl, hasProxyUpdate: true });
-          const sub2api = Object.hasOwn(entry, "remark") ? await updateJobRemark(existing, entry.remark) : null;
+          if (Object.hasOwn(entry, "accountCostCny")) await updateJobAccountCost(existing, entry.accountCostCny);
+          if (entry.accountTags) await accountTagCatalog.remember(body.tags, entry.accountTags);
+          const sub2api = Object.hasOwn(entry, "remark") ? await updateJobRemark(existing, entry.remark, entry.remarkTagsOnly ? entry.accountTags : null) : null;
           existing.autoTaskEligible = true;
           existing.autoTaskActions = [];
           existing.autoTaskStatus = "idle";
@@ -1284,6 +1294,7 @@ export function createConsoleApp(options = {}) {
         const assignedProxy = assignedProxies.get(entry.email.toLowerCase()) || null;
         const proxyUrl = effectiveAccountProxyUrl(assignedProxy?.url, consoleSettings.current.globalProxyUrl, requestedProxyUrl);
         const job = await startJob(entry.email, { ...entry, assignedProxyId: assignedProxy?.id }, proxyUrl);
+        if (entry.accountTags) await accountTagCatalog.remember(body.tags, entry.accountTags);
         const sub2api = Object.hasOwn(entry, "remark") ? await synchronizeSub2ApiRemark(job) : null;
         job.autoTaskEligible = true;
         await saveJobMetadata(job);
@@ -1810,20 +1821,7 @@ export function createConsoleApp(options = {}) {
       try { cost = normalizeAccountCost(body.accountCostCny); } catch (error) { throw httpError(400, error.message); }
       await withEmailJobLock(job.email, async () => {
         if (jobs.get(job.id) !== job || job.deleted) throw httpError(404, "Login flow not found");
-        const matching = [...jobs.values()].filter(item => item.email.toLowerCase() === job.email.toLowerCase());
-        const fixedCost = smsExpenses.total(job.email);
-        if (Math.round(cost * 100) < Math.round(fixedCost * 100)) throw httpError(400, `账号总成本不能低于固定接码成本 ¥${fixedCost.toFixed(2)}`);
-        const before = matching.map(item => ({ item, cost: item.accountCostCny, base: item.accountBaseCostCny, at: item.accountCostUpdatedAt }));
-        const at = new Date(Math.max(Date.now(), ...matching.map(item => (Date.parse(item.accountCostUpdatedAt) || 0) + 1))).toISOString();
-        try {
-          for (const item of matching) { item.accountCostCny = cost; item.accountBaseCostCny = (Math.round(cost * 100) - Math.round(fixedCost * 100)) / 100; item.accountCostUpdatedAt = at; }
-          await Promise.all(matching.map(saveJobMetadata));
-          const entry=matching.find(j=>j.resultSaved || getSub2ApiAccountStatusForJob(j).inPool);if(entry)book.expense("account",entry.email.toLowerCase(),entry.createdAt,cents(entry.accountBaseCostCny ?? cost));
-        } catch (error) {
-          for (const old of before) { old.item.accountCostCny = old.cost; old.item.accountBaseCostCny = old.base; old.item.accountCostUpdatedAt = old.at; }
-          await Promise.allSettled(matching.map(saveJobMetadata));
-          throw error;
-        }
+        await updateJobAccountCost(job, cost);
       });
       sendJson(res, 200, { job: publicJob(job) });
       return;
@@ -2559,8 +2557,9 @@ export function createConsoleApp(options = {}) {
       autoTaskEligible: credentials.autoTaskEligible === true,
       teamPoolUploadStatus: credentials.teamPoolUploadStatus || null,
       remark: normalizeAccountRemark(credentials.remark || ""),
-      accountCostCny: 0,
-      accountCostUpdatedAt: null,
+      accountCostCny: credentials.accountCostCny ?? 0,
+      accountCostUpdatedAt: Object.hasOwn(credentials, "accountCostCny") ? createdAt : null,
+      ...(Object.hasOwn(credentials, "accountCostCny") ? { accountBaseCostCny: (Math.round(credentials.accountCostCny * 100) - Math.round(smsExpenses.total(email) * 100)) / 100 } : {}),
       remarkSyncPending: Object.hasOwn(credentials, "remark"),
       remarkRevision: crypto.randomUUID(),
       hasPasswordCredential: Boolean(password),
@@ -7598,6 +7597,29 @@ export function createConsoleApp(options = {}) {
     return { accountBaseCostCny: restoredAccountCost(metadata.account_base_cost_cny ?? metadata.account_cost_cny),
       accountCostCny: restoredAccountCost(metadata.account_cost_cny),
       accountCostUpdatedAt: Number.isFinite(Date.parse(metadata.account_cost_updated_at)) ? metadata.account_cost_updated_at : null };
+  }
+
+  function validateAccountCostFloor(email, cost) {
+    const fixedCost = smsExpenses.total(email);
+    if (Math.round(cost * 100) < Math.round(fixedCost * 100)) throw httpError(400, `账号总成本不能低于固定接码成本 ¥${fixedCost.toFixed(2)}`);
+    return fixedCost;
+  }
+
+  async function updateJobAccountCost(job, cost) {
+    const matching = [...jobs.values()].filter(item => item.email.toLowerCase() === job.email.toLowerCase());
+    const fixedCost = validateAccountCostFloor(job.email, cost);
+    const before = matching.map(item => ({ item, cost: item.accountCostCny, base: item.accountBaseCostCny, at: item.accountCostUpdatedAt }));
+    const at = new Date(Math.max(Date.now(), ...matching.map(item => (Date.parse(item.accountCostUpdatedAt) || 0) + 1))).toISOString();
+    try {
+      for (const item of matching) { item.accountCostCny = cost; item.accountBaseCostCny = (Math.round(cost * 100) - Math.round(fixedCost * 100)) / 100; item.accountCostUpdatedAt = at; }
+      await Promise.all(matching.map(saveJobMetadata));
+      const entry = matching.find(item => item.resultSaved || getSub2ApiAccountStatusForJob(item).inPool);
+      if (entry) book.expense("account", entry.email.toLowerCase(), entry.createdAt, cents(entry.accountBaseCostCny ?? cost));
+    } catch (error) {
+      for (const old of before) { old.item.accountCostCny = old.cost; old.item.accountBaseCostCny = old.base; old.item.accountCostUpdatedAt = old.at; }
+      await Promise.allSettled(matching.map(saveJobMetadata));
+      throw error;
+    }
   }
 
   async function updateJobRemark(job, value, tags = null) {

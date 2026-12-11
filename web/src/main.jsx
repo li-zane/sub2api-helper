@@ -4,6 +4,7 @@ import { DEFAULT_PLAN_TYPE_MAPPING, normalizePlanTypeMapping, formatPlanTypeLabe
 import { RemarkDialog } from "./remark-dialog.jsx";
 import { AccountRemark } from "./account-remark.jsx";
 import { AccountTags } from "./account-tags.jsx";
+import { BatchAccountDetails, batchDetailsPayload, emptyBatchDetails } from "./batch-account-details.jsx";
 import { deferredDialog } from "./deferred-dialog.jsx";
 import { useConsoleSettings } from "./use-console-settings.jsx";
 import { consoleFetch as fetch, getConsoleBootstrap } from "./console-api.mjs";
@@ -153,6 +154,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchText, setBatchText] = useState("");
+  const [batchDetails, setBatchDetails] = useState(emptyBatchDetails);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchError, setBatchError] = useState("");
   const [webBatch, setWebBatch] = useState(() => { try { const b = JSON.parse(sessionStorage.getItem(BATCH_KEY)); return b && Array.isArray(b.attempts) && Array.isArray(b.failed) && Array.isArray(b.skipped) ? b : null; } catch { return null; } });
@@ -1459,11 +1461,12 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs/batch", {
         method: "POST",
-        body: JSON.stringify({ text: batchText }),
+        body: JSON.stringify({ text: batchText, ...batchDetailsPayload(batchDetails) }),
       });
       setPage(1);
       if (page === 1) setJobs((current) => mergeJobs(data.jobs, current).slice(0, 20));
       setBatchText("");
+      setBatchDetails(emptyBatchDetails());
       setBatchError("");
       setBatchOpen(false);
       setError("");
@@ -2049,7 +2052,7 @@ function App() {
           <button
             className="primary-button add-batch-button"
             type="button"
-            onClick={() => { setBatchError(""); setBatchOpen(true); }}
+            onClick={() => { setBatchError(""); setBatchOpen(true); loadTagOptions().catch(() => {}); }}
             disabled={!token}
           >
             <ListPlus size={15} />
@@ -3432,7 +3435,9 @@ function App() {
                 : "name@example.com----账号密码----JBSWY3DPEHPK3PXP(首批账号)\nname2@icloud.com----https://mail.example/messages/name2\nBASE32二步验证密钥::name3@example.dev::账号密码"}
               spellCheck="false"
               autoFocus
+              disabled={batchBusy}
             />
+            <BatchAccountDetails value={batchDetails} onChange={setBatchDetails} disabled={batchBusy} options={tagOptions} />
             {batchError && <div className="dialog-error" role="alert"><CircleAlert size={15} />{batchError}</div>}
             <div className="dialog-footer">
               <button type="button" className="cancel-button" onClick={() => setBatchOpen(false)} disabled={batchBusy}>取消</button>

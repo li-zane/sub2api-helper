@@ -272,6 +272,25 @@ try {
   assert.equal(download.accounts[0].notes, "中文括号");
   const downloadBatch = await (await fetch(`${base}/api/jobs/download-batch`, { method: "POST", headers, body: JSON.stringify({ ids: [id] }) })).json();
   assert.equal(downloadBatch.accounts[0].notes, "中文括号");
+  const batchDetails = await post("/api/jobs/batch", {
+    text: `${email}----password----${secret}(每号备注)\n${email.toUpperCase()}----password----${secret}(每号备注)`,
+    price: { mode: "total", amount: "12.34" },
+    tags: { merchant: "批量商家", trip: "晚班车", validity: "轮转", stopAt: "2026-12-11T09:30" },
+  }, 201);
+  assert.equal(batchDetails.jobs.length, 1, "duplicate input addresses produce one shared per-account price");
+  assert.equal(batchDetails.jobs[0].accountCostCny, 12.34);
+  assert.equal(batchDetails.jobs[0].remark, "每号备注 [商家] 批量商家, [车次] 晚班车, [时效] 轮转, [停止时间] 2026-12-11 09:30。");
+  assert.deepEqual(batchDetails.jobs[0].accountTags, { merchant: "批量商家", trip: "晚班车", validity: "轮转", stopAt: "2026-12-11T09:30" });
+  assert(records.slice(0, 2).every(account => account.notes === batchDetails.jobs[0].remark), "explicit imported notes and common tags both reach existing pool records");
+  records[1].notes += "远端保留内容";
+  const batchTagsOnly = await post("/api/jobs/batch", { text: email, tags: { trip: "头车" } }, 201);
+  assert.equal(batchTagsOnly.jobs[0].accountCostCny, 12.34, "omitted pricing preserves the existing cost");
+  assert(records[1].notes.endsWith("远端保留内容"), "common tags without imported notes preserve each pool record's own free text");
+  const invalidBatchDetails = await post("/api/jobs/batch", {
+    text: email, price: { mode: "total", amount: -1 },
+  }, 400);
+  assert.match(invalidBatchDetails.error, /非负数字/);
+  assert.equal((await localJob()).remark, batchTagsOnly.jobs[0].remark, "invalid pricing leaves saved notes unchanged");
   await post(`/api/jobs/${newId}/remark`, { remark: "新号备注" });
   await post("/api/sub2api/upload", { ids: [newId], config });
   assert.equal(creates.at(-1).notes, "新号备注");
