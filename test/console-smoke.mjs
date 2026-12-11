@@ -585,11 +585,11 @@ try {
   const changePhoneJob = await waitForJob(
     headers,
     phoneFallbackJobId,
-    (value) => value.status === "phone" && /更换手机号/.test(value.prompt || ""),
+    (value) => value.status === "phone" && /号码验证存在风控/.test(value.phoneError || ""),
   );
   assert.equal(changePhoneJob.attempt, 1, "a phone-specific fallback error must not restart account login");
   assert.equal(changePhoneJob.restartRequired, false);
-  assert.match(changePhoneJob.phoneError || "", /手机号触发了风控/);
+  assert.match(changePhoneJob.phoneError || "", /号码验证存在风控.*自动取号和换号已停止/);
   const secondPhoneInput = await fetch(`${baseUrl}/api/jobs/${phoneFallbackJobId}/input`, {
     method: "POST",
     headers,
