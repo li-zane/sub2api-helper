@@ -1,4 +1,5 @@
 import { displayDateTime } from "./display-time.mjs";
+import { phoneFeedbackLabel } from "./sms-feedback.mjs";
 
 const LABELS = {
   initial_web_login: "首次 Web 登录",
@@ -151,10 +152,20 @@ export function recentOperation(job, statusLabels = {}) {
   if (job.webSessionRepairRetryAt) add("Web 自动重登冷却中", `最早重试时间：${job.webSessionRepairRetryAt}；到期后由巡检调度。可手动检测 Web 会话，确认失效后立即重登。`);
   if (job.poolRefreshAction) add("号池更新", job.poolRefreshError || (job.poolRefreshDueAt ? `冷却至 ${job.poolRefreshDueAt}` : job.poolRefreshReady ? "正在更新号池凭据" : "授权完成后更新号池凭据"));
   if (job.autoRepairBlocked) add("号池监控已永久跳过", job.autoRepairBlockedReason || "账号已不可用");
+  // The team space disappeared and the account was authorized as personal; that
+  // is an explanation, not a failure of this operation.
+  if (job.workspaceFallback?.to) add("工作空间回退", `原团队空间已不可用，本次授权改用个人空间${job.workspaceFallback.planType ? `（${job.workspaceFallback.planType}）` : ""}。`);
   if (job.banProxyReleasePending) add("封禁账号 IP 解绑待重试", job.banProxyReleaseError || "正在解绑");
   if (job.mailApiError && job.status === "email_otp") add("邮箱服务反馈", job.mailApiError);
-  if (job.phoneError) add("手机验证反馈", job.phoneError);
+  if (job.phoneError) add(phoneFeedbackLabel(job.phoneError), job.phoneError);
   if (job.smsError) add("接码平台反馈", job.smsError);
+  // A failure from an earlier automatic attempt must not be presented as the
+  // cause of this operation; only a newer auto-task failure is shown.
+  if (job.autoTaskStatus === "failed" && job.autoTaskError) {
+    const failedAt = Date.parse(job.autoTaskErrorAt || "");
+    const operationAt = Date.parse(job.lastOperationAt || job.createdAt || "");
+    if (Number.isFinite(failedAt) && (!Number.isFinite(operationAt) || failedAt >= operationAt)) add("自动任务失败", job.autoTaskError);
+  }
   return { type, label: LABELS[type] || "账号操作", result, tone,
     at: job.lastOperationAt || job.createdAt, text: details.join("\n\n") };
 }

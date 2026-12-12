@@ -1,5 +1,6 @@
 import { overloadFilterValue, fingerprintFilterValue } from "../web/src/codex-status-filter.mjs";
 import { createSmsPoolPolicy, restoreSmsPoolPolicy, normalizeSmsPoolRoute, excludedSmsPools, recordSmsPoolFailure, deferSmsPool, DEFAULT_SMS_POOL_FAILURE_LIMIT } from "./sms-pool-policy.mjs";
+import { ACCOUNT_SCOPED_PHONE_REFUSAL, blamesSmsPool, friendlyPhoneError, friendlyPhoneOtpError, isTerminalPhoneRejection, shouldReplaceRejectedOtp } from "./sms-phone-policy.mjs";
 import { generateAccountPassword } from "./account-password.mjs";
 import { appendAccountLogResult, beginAccountLogOperation, finishAccountLogOperation, restoreAccountLogOperation, readAccountLogEntries, markAccountLogSms } from "./account-log-entries.mjs";
 import crypto from "node:crypto";
@@ -1286,6 +1287,7 @@ export function createConsoleApp(options = {}) {
           existing.autoTaskStatus = "idle";
           existing.autoTaskIndex = 0;
           existing.autoTaskError = null;
+          existing.autoTaskErrorAt = null;
           existing.autoTaskFingerprintRunId = null;
           await saveJobMetadata(existing);
           if ((existing.resultSaved || existing.webSessionAvailable) && !isActive(existing.status)) await queueConfiguredTaskActions(existing);
@@ -2634,6 +2636,7 @@ export function createConsoleApp(options = {}) {
       autoTaskStatus: "idle",
       autoTaskIndex: 0,
       autoTaskError: null,
+      autoTaskErrorAt: null,
       autoTaskEligible: false,
       ...newSmsState(),
     };
@@ -2755,7 +2758,8 @@ export function createConsoleApp(options = {}) {
       if (!job.proxyFallbackActive && consoleSettings.current.accountProxyMode !== "plan") job.proxyUrl = effectiveAccountProxyUrl(job.proxyUrl, consoleSettings.current.globalProxyUrl);
       if (!current()) return;
       const oauthSettings = consoleSettings.current.accountProxyMode === "plan" && ["full", "web_login"].includes(mode)
-        ? { codexAuthMode: consoleSettings.current.codexAuthMode, phasedProxy: true, loginProxyFixed: hasBinding, loginProxyUrl: hasBinding ? job.proxyUrl : consoleSettings.current.globalProxyUrl }
+        ? { codexAuthMode: consoleSettings.current.codexAuthMode, phasedProxy: true, loginProxyFixed: Boolean(job.proxyUrl),
+            loginProxyUrl: job.proxyUrl || authorizationPhaseProxyUrl(job) }
         : ["full", "refresh"].includes(mode) ? await codexOAuthSettingsForJob(job)
           : { codexAuthMode: "local", ...(consoleSettings.current.accountProxyMode === "plan" && !hasBinding ? { phasedProxy: true, loginProxyUrl: consoleSettings.current.globalProxyUrl } : {}) };
       if (!current()) return;
@@ -2851,6 +2855,24 @@ export function createConsoleApp(options = {}) {
     touch(job);
     void saveJobMetadata(job).catch(() => {});
     scheduleQueuedJobs();
+  }
+
+  // A team space that no longer exists cannot be re-entered. Keep the durable
+  // binding in sync with the space the authorization actually used, so the next
+  // attempt stops pinning the dead team and re-discovers the personal space.
+  function applyWorkspaceFallback(job, notice) {
+    const from = String(notice?.from || job.teamWorkspaceId || "").trim() || null;
+    const to = String(notice?.to || "").trim();
+    if (!to) return false;
+    job.workspaceFallback = { from, to, planType: notice?.planType || null,
+      reason: notice?.reason || null, at: new Date().toISOString() };
+    if (!from || !job.teamWorkspaceId || job.teamWorkspaceId === from) job.teamWorkspaceId = null;
+    job.workspaceOAuthPending = null;
+    job.workspaceOAuthTarget = null;
+    if (notice?.planType) job.workspacePlanType = notice.planType;
+    appendJobLog(job, `[workspace] ${from ? `团队空间 ${from}` : "原工作空间"} 已不可用，本次授权改用个人空间 ${to}${notice?.planType ? `（${notice.planType}）` : ""}；号池随后按新空间更新。\n`);
+    touch(job);
+    return true;
   }
 
   function helperLoginProxyRoute(job, proxyUrl) {
@@ -2974,6 +2996,14 @@ export function createConsoleApp(options = {}) {
           const ip = proxy?.detectedIpAddress || job.boundIp;
           book.proxyActivity.noteUse(monitorBackendIdentity(sub2ApiSettingsConfig), ip, accountLoginEmails.key(job.email));
         }
+        return;
+      }
+      if (message?.type === "workspace-fallback") {
+        void withEmailJobLock(job.email, async () => {
+          if (job.runId !== runId || job.child !== child) return;
+          if (!applyWorkspaceFallback(job, message)) return;
+          await saveJobMetadata(job);
+        }).catch(() => {});
         return;
       }
       if (!options.phasedProxy || job.runId !== runId || job.child !== child || !isActive(job.status)) return;
@@ -3687,6 +3717,7 @@ export function createConsoleApp(options = {}) {
     job.teamOwnerWorkspaceIds = Array.isArray(metadata.team_owner_workspace_ids) ? metadata.team_owner_workspace_ids.filter(id => typeof id === "string").slice(0, 100) : [];
     job.teamParentJobId = metadata.team_parent_job_id || null;
     job.teamWorkspaceId = metadata.team_workspace_id || null;
+    job.workspaceFallback = metadata.workspace_fallback || null;
     job.teamOwnerEmail = metadata.team_owner_email || null;
     job.workspaceInvitation = metadata.workspace_invitation || null;
     job.teamPoolUploadStatus = ["running", "pending", "completed", "failed"].includes(metadata.team_pool_upload_status)
@@ -4844,14 +4875,22 @@ export function createConsoleApp(options = {}) {
     const sendFailures = [...scan.matchAll(/\[warn\] Could not send SMS to (\+\d+):[^\S\r\n]*([^\r\n]+)\r?\n/g)];
     if (sendFailures.length && freshSmsFailure("send", sendFailures.at(-1))) {
       const latest = sendFailures.at(-1);
-      job.smsAutoStopped = !shouldReplaceRejectedPhone(latest[2]);
-      if (job.smsAutoStopped) job.smsAutoBlockedRunId = job.runId;
+      const terminal = isTerminalPhoneRejection(latest[2]);
+      job.smsAutoStopped = terminal;
+      if (terminal) job.smsAutoBlockedRunId = job.runId;
       job.smsAutoRetryReady = smsScanBase + phoneNumberPromptIndex > job.smsLastFailurePosition;
       job.currentPhone = latest[1];
       job.phoneError = friendlyPhoneError(latest[2]);
+      const budget = smsProviderSettingsState.settings.maxAutoNumbers;
+      if (!terminal && ACCOUNT_SCOPED_PHONE_REFUSAL.test(String(latest[2] || ""))) {
+        appendJobLog(job, `[sms] 上游拒绝属于账号/出口 IP 级（风控或频率），本次授权继续换号，已用 ${job.smsAutoNumberCount || 0}/${budget} 个号码。\n`);
+      }
       if (job.smsOrderId && job.smsNumber === job.currentPhone) {
         rememberRejectedSmsPool(job, latest[2]);
-        releaseSmsNumber(job, "error", job.phoneError || "该平台手机号无法接收验证码，请重新取号或手动输入其他手机号");
+        // A refusal we are about to retry is not a platform error: keep it out of
+        // the provider feedback line and report it as an upstream refusal instead.
+        releaseSmsNumber(job, terminal ? "error" : "refused", terminal
+          ? job.phoneError || "该平台手机号无法接收验证码，请重新取号或手动输入其他手机号" : null);
       }
       setStage(job, "phone", job.smsAutoStopped
         ? `短信发送失败：${job.phoneError || "需要人工检查"}；自动取号已暂停`
@@ -4875,20 +4914,13 @@ export function createConsoleApp(options = {}) {
         "phone_otp",
         job.currentPhone ? `请重新输入发送至 ${job.currentPhone} 的验证码` : "请重新输入手机验证码",
       );
-      if (/suspicious behavior|phone_suspicious_behavior/i.test(validationMessage)) {
-        job.smsAutoStopped = true;
-        job.smsAutoBlockedRunId = job.runId;
-        releaseSmsNumber(job, "error", job.phoneError);
-        setStage(job, "phone_otp", `${job.phoneError}；自动取号已暂停`);
-        stopAutomaticSmsAttempt(job, "PHONE_RISK_REJECTED", job.phoneError);
-        return;
-      }
-      if (shouldReplaceRejectedPhone(validationMessage)) {
+      if (shouldReplaceRejectedOtp(validationMessage)) {
         rememberRejectedSmsPool(job, validationMessage);
         job.smsAutoStopped = false;
         job.smsAutoRetryReady = false;
-        job.smsError = job.phoneError;
-        appendJobLog(job, "[sms] 当前手机号已被服务端拒绝，停止提交旧验证码并自动返回换号步骤。\n");
+        appendJobLog(job, ACCOUNT_SCOPED_PHONE_REFUSAL.test(String(validationMessage || ""))
+          ? "[sms] 上游把验证码校验判为账号/出口 IP 级风控，本轮继续换号，不结束授权。\n"
+          : "[sms] 当前手机号已被服务端拒绝，停止提交旧验证码并自动返回换号步骤。\n");
         void submitJobInput(job, { action: "change_phone", value: "" }, {
           preservePhoneError: true,
         }).catch((error) => {
@@ -4897,6 +4929,9 @@ export function createConsoleApp(options = {}) {
         touch(job);
         return;
       }
+      // A wrong or expired code keeps the manual retry opportunity; only a dead
+      // account/session ends the attempt here.
+      if (isTerminalPhoneRejection(validationMessage) && stopAutomaticSmsAttempt(job, "PHONE_SEND_STOPPED", job.phoneError)) return;
     }
     if (scan.includes("[ok] Phone OTP validated")) {
       const acceptedPosition = `${job.runId}:${smsScanBase + scan.lastIndexOf("[ok] Phone OTP validated")}`;
@@ -5166,15 +5201,6 @@ export function createConsoleApp(options = {}) {
     touch(job);
   }
 
-  function friendlyPhoneError(message) {
-    const text = String(message || "");
-    if (/voip_phone_disallowed/i.test(text)) return "上游不接受虚拟/VoIP 号码，请更换非虚拟号码";
-    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return "上游已拒绝并提示号码验证存在风控，自动取号和换号已停止；请稍后再试或联系官方支持";
-    if (/too many|rate.?limit|HTTP 429/i.test(text)) return "短信发送过于频繁，请稍后重试或更换手机号";
-    if (/already|used|unsupported|invalid phone/i.test(text)) return "该手机号不可用或已被使用，请更换手机号";
-    return "短信验证码发送失败，请更换手机号后重试";
-  }
-
   function extractResponseMessage(value) {
     const text = String(value || "").trim();
     const jsonAt = text.indexOf("{");
@@ -5194,36 +5220,6 @@ export function createConsoleApp(options = {}) {
       }
     }
     return text;
-  }
-
-  function friendlyPhoneOtpError(message) {
-    const text = String(message || "");
-    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return "上游已拒绝并提示号码验证存在风控，自动取号和换号已停止；请稍后再试或联系官方支持";
-    if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return "该手机号已关联停用账号，请更换手机号";
-    if (/phone_recently_used|phone number was recently used/i.test(text)) {
-      return "该手机号近期已被使用，已停止重复提交，请更换手机号";
-    }
-    if (/phone_number_in_use|phone number already in use/i.test(text)) {
-      return "该手机号已绑定其他账号，请更换手机号";
-    }
-    if (/expired/i.test(text)) return "手机验证码已过期，请重新发送或更换手机号";
-    if (/too many|rate.?limit|HTTP 429/i.test(text)) {
-      return "验证次数过多，已停止自动提交，请稍后更换手机号";
-    }
-    return "手机验证码不正确，请重新输入；也可以重新发送或更换手机号";
-  }
-
-  function shouldReplaceRejectedPhone(message) {
-    const text = String(message || "");
-    // A risk-control refusal is not evidence that another purchased number will
-    // work; stop this authorization rather than cycling through more numbers.
-    if (/suspicious behavior|phone_suspicious_behavior/i.test(text)) return false;
-    if (/phone number is already linked to (?:a |an )?(?:suspended|deactivated) account/i.test(text)) return true;
-    // Upstream sometimes uses HTTP 429 for an explicitly number-scoped refusal.
-    if (/voip_phone_disallowed|phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use/i.test(text)) return true;
-    // Account/session/global throttling is not repaired by buying another number.
-    if (/HTTP 429|rate.?limit|too many|account_(?:deactivated|suspended)|invalid_auth|session.*expired/i.test(text)) return false;
-    return /phone_recently_used|phone number was recently used|phone_number_in_use|phone number already in use|phone.*already.*used|phone.*unsupported|invalid phone|unsupported.*phone/i.test(text);
   }
 
   function queueSmsCostSync(email) {
@@ -5312,7 +5308,7 @@ export function createConsoleApp(options = {}) {
   }
 
   function rememberRejectedSmsPool(job, message) {
-    if (job.smsProviderId !== "smsbower" || !job.smsOrderId || job.smsOrderRoute?.requestId !== job.smsOrderId || job.smsNumber !== job.currentPhone || !shouldReplaceRejectedPhone(message)) return;
+    if (job.smsProviderId !== "smsbower" || !job.smsOrderId || job.smsOrderRoute?.requestId !== job.smsOrderId || job.smsNumber !== job.currentPhone || !blamesSmsPool(message)) return;
     const limit = smsProviderSettingsState.settings.maxFailuresPerPool ?? DEFAULT_SMS_POOL_FAILURE_LIMIT;
     const result = recordSmsPoolFailure(currentSmsPoolPolicy(job), job.smsOrderRoute, message, limit);
     if (!result) return;
@@ -5427,7 +5423,9 @@ export function createConsoleApp(options = {}) {
     if (job.smsAutoStopped || job.smsAutoRetryReady === false) return;
     const limit = state.settings.maxAutoNumbers;
     if ((job.smsAutoNumberCount || 0) >= limit) {
-      job.prompt = `自动取号已达本次授权上限 ${limit} 次，请检查风控反馈后手动处理`;
+      job.prompt = job.phoneError
+        ? `本轮已达自动取号上限 ${limit} 次（换满 ${limit} 个号码仍被拒绝：${job.phoneError}）`
+        : `自动取号已达本次授权上限 ${limit} 次，请检查接码反馈后手动处理`;
       if (!job.smsAutoLimitLogged) {
         job.smsAutoLimitLogged = true;
         appendJobLog(job, `[sms] 自动取号已达上限 ${limit} 次，停止购买新号码。\n`);
@@ -5441,7 +5439,7 @@ export function createConsoleApp(options = {}) {
     // Claim synchronously; cancel/timeout must not wait for a supplier request.
     void (async () => {
       try {
-        appendJobLog(job, `[sms] 自动取号 ${job.smsAutoNumberCount}/${limit}；仅对明确的号码拒绝自动换号。\n`);
+        appendJobLog(job, `[sms] 自动取号 ${job.smsAutoNumberCount}/${limit}；号码级与账号级（风控/频率）拒绝都会继续换号，直到本上限。\n`);
         await acquireSmsNumber(job, providerId, config);
       } catch (error) {
         if (job.runId !== runId || job.status !== "phone") return;
@@ -5748,8 +5746,8 @@ export function createConsoleApp(options = {}) {
       const preservedPhoneError = options.preservePhoneError ? job.phoneError : null;
       releaseSmsNumber(
         job,
-        options.preservePhoneError ? "error" : "idle",
-        options.preservePhoneError ? preservedPhoneError : null,
+        options.preservePhoneError ? "refused" : "idle",
+        null,
       );
       job.currentPhone = null;
       job.phoneError = preservedPhoneError;
@@ -9126,9 +9124,25 @@ export function createConsoleApp(options = {}) {
     return planCodexProxyRoute(job, workspaceId);
   }
 
+  // A PlanType that resolves to direct would send the phone binding and OAuth
+  // steps out of the shared host IP although the Web login already used the
+  // configured dynamic proxy. Keep that same exit for the authorization phase;
+  // the pool binding itself stays direct. An explicit manual direct binding is
+  // never overridden.
+  function authorizationPhaseProxyUrl(job) {
+    if (job.proxyUrl || job.manualProxyBinding || job.proxyFallbackActive) return job.proxyUrl || null;
+    if (consoleSettings.current.accountProxyMode !== "plan") return null;
+    return consoleSettings.current.globalProxyUrl || null;
+  }
+
   function planCodexProxyRoute(job, workspaceId) {
     const config = sub2ApiSettingsConfig;
-    return { proxyUrl: job.proxyUrl || null, helperLoginProxy: helperLoginProxyRoute(job, job.proxyUrl), codexAuthMode: consoleSettings.current.codexAuthMode,
+    const proxyUrl = authorizationPhaseProxyUrl(job);
+    if (proxyUrl && !job.proxyUrl && job.authorizationPhaseProxyRunId !== job.runId) {
+      job.authorizationPhaseProxyRunId = job.runId;
+      appendJobLog(job, "[proxy-plan] 该 PlanType 的方案为直连，授权阶段改用网页登录使用的同一个动态代理；号池绑定保持直连。\n");
+    }
+    return { proxyUrl, helperLoginProxy: helperLoginProxyRoute(job, proxyUrl), codexAuthMode: consoleSettings.current.codexAuthMode,
       workspaceId: typeof workspaceId === "string" ? workspaceId : null,
       sub2ApiOAuth: ["sub2api", "cli"].includes(consoleSettings.current.codexAuthMode) ? { baseUrl: config.baseUrl, adminApiKey: config.adminApiKey, proxyId: normalizeStoredProxyId(job.assignedProxyId) } : null };
   }
@@ -9927,6 +9941,7 @@ export function createConsoleApp(options = {}) {
       autoTaskStatus: job.autoTaskStatus || "idle",
       autoTaskIndex: Number(job.autoTaskIndex || 0),
       autoTaskError: job.autoTaskError || null,
+      autoTaskErrorAt: job.autoTaskErrorAt || null,
       autoTaskEligible: job.autoTaskEligible === true,
       attempt: job.attempt,
       queuePosition,
@@ -10175,6 +10190,7 @@ export function createConsoleApp(options = {}) {
       teamOwnerWorkspaceIds: job.teamOwnerWorkspaceIds || [],
       teamParentJobId: job.teamParentJobId || null,
       teamWorkspaceId: job.teamWorkspaceId || null,
+      workspaceFallback: job.workspaceFallback || null,
       teamOwnerEmail: job.teamOwnerEmail || null,
       workspaceInvitation: job.workspaceInvitation || null,
       teamPoolUploadStatus: job.teamPoolUploadStatus || null,
@@ -10396,6 +10412,7 @@ export function createConsoleApp(options = {}) {
         related.poolRefreshAction = null; related.poolRefreshDueAt = null; related.poolRefreshReady = false;
         if (["pending", "running"].includes(related.autoTaskStatus)) {
           related.autoTaskStatus = "failed"; related.autoTaskError = "账号已确认永久停用，自动任务已停止";
+          related.autoTaskErrorAt = new Date().toISOString();
         }
         await saveJobMetadata(related);
       }
@@ -11565,6 +11582,7 @@ export function createConsoleApp(options = {}) {
       autoTaskStatus: status,
       autoTaskIndex: Math.max(0, Math.min(actions.length, Number(metadata.auto_task_index) || 0)),
       autoTaskError: metadata.auto_task_error || null,
+      autoTaskErrorAt: metadata.auto_task_error_at || null,
       autoTaskEligible: metadata.auto_task_eligible === true,
       autoTaskFingerprintRunId: metadata.auto_task_fingerprint_run_id || null,
     };
@@ -12107,6 +12125,7 @@ export function createConsoleApp(options = {}) {
     job.autoTaskIndex = 0;
     job.autoTaskStatus = "pending";
     job.autoTaskError = null;
+    job.autoTaskErrorAt = null;
     job.autoTaskEligible = false;
     if (remaining.includes(IMPORT_FINGERPRINT_ACTION)) job.autoTaskFingerprintRunId ||= crypto.randomUUID();
     touch(job);
@@ -12147,11 +12166,11 @@ export function createConsoleApp(options = {}) {
     const missing = configured.filter(a => ["enable-overload-detection", "enable-overload-cooldown", IMPORT_FINGERPRINT_ACTION].includes(a) && !done.includes(a));
     if (job.autoTaskStatus === "failed" && previous.slice(job.autoTaskIndex || 0).some(a => ["authorize-codex", "upload"].includes(a)) && job.teamPoolUploadStatus !== "completed") missing.unshift("upload");
     if (!missing.length) {
-      if (job.autoTaskStatus === "failed" && job.teamPoolUploadStatus === "completed") { job.autoTaskStatus = "completed"; job.autoTaskError = null; await saveJobMetadata(job); }
+      if (job.autoTaskStatus === "failed" && job.teamPoolUploadStatus === "completed") { job.autoTaskStatus = "completed"; job.autoTaskError = null; job.autoTaskErrorAt = null; await saveJobMetadata(job); }
       return;
     }
     job.autoTaskActions = [...done, ...missing]; job.autoTaskIndex = done.length;
-    job.autoTaskStatus = "pending"; job.autoTaskError = null;
+    job.autoTaskStatus = "pending"; job.autoTaskError = null; job.autoTaskErrorAt = null;
     appendJobLog(job, `[auto] 子号继续 team 预设：${formatTaskAutoActions(missing)}。\n`);
     await saveJobMetadata(job);
     if (!startup) void runConfiguredTaskActions(job);
@@ -12168,6 +12187,7 @@ export function createConsoleApp(options = {}) {
     job.autoTaskStatus = "pending";
     job.autoTaskIndex = 0;
     job.autoTaskError = null;
+    job.autoTaskErrorAt = null;
     job.autoTaskFingerprintRunId = actions.includes(IMPORT_FINGERPRINT_ACTION) ? crypto.randomUUID() : null;
     job.prompt = `Web 登录完成，正在准备自动任务：${formatTaskAutoActions(actions)}`;
     appendJobLog(job, `[auto] ${formatTaskAutoActions(actions)} 已按 PlanType ${getJobPlanType(job) || "未知"} 排队执行。\n`);
@@ -12240,11 +12260,13 @@ export function createConsoleApp(options = {}) {
       }
       job.autoTaskStatus = "completed";
       job.autoTaskError = null;
+      job.autoTaskErrorAt = null;
       if (job.status === "completed") job.prompt = "自动任务已完成";
       appendJobLog(job, `[auto] 已完成：${formatTaskAutoActions(job.autoTaskActions)}。\n`);
     } catch (error) {
       job.autoTaskStatus = "failed";
       job.autoTaskError = String(error?.message || error).slice(0, 500);
+      job.autoTaskErrorAt = new Date().toISOString();
       if (job.status === "completed") job.prompt = `自动任务失败：${job.autoTaskError}`;
       appendJobLog(job, `[auto] 自动任务失败：${job.autoTaskError}。可在任务列表中手动重试对应命令。\n`);
     }
@@ -12497,6 +12519,7 @@ export function createConsoleApp(options = {}) {
           team_owner_workspace_ids: job.teamOwnerWorkspaceIds || [],
           team_parent_job_id: job.teamParentJobId || null,
           team_workspace_id: job.teamWorkspaceId || null,
+          workspace_fallback: job.workspaceFallback || null,
           team_owner_email: job.teamOwnerEmail || null,
           workspace_invitation: job.workspaceInvitation || null,
           team_pool_upload_status: job.teamPoolUploadStatus || null,
@@ -12589,6 +12612,7 @@ export function createConsoleApp(options = {}) {
           auto_task_status: job.autoTaskStatus || "idle",
           auto_task_index: Number(job.autoTaskIndex || 0),
           auto_task_error: job.autoTaskError || null,
+          auto_task_error_at: job.autoTaskErrorAt || null,
           auto_task_eligible: job.autoTaskEligible === true,
           auto_task_fingerprint_run_id: job.autoTaskFingerprintRunId || null,
           updated_at: new Date().toISOString(),

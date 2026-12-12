@@ -22,21 +22,23 @@ const server = http.createServer(async (req, res) => {
   const send = data => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(data)); };
   if (url.pathname === "/api/auth/session") return send({ accessToken: jwt(personalId, "free"), user: { email } });
   if (url.pathname === "/backend-api/accounts/check/v4-2023-04-27") return send({ default_account_id: personalId,
-    accounts: [{ id: personalId, structure: "personal", plan_type: "free", can_access_with_session: true },
-      { id: teamId, structure: "workspace", plan_type: "team", can_access_with_session: scenario !== "unavailable" }] });
+    accounts: scenario === "team-gone" ? [{ id: personalId, structure: "personal", plan_type: "free", can_access_with_session: true }]
+      : [{ id: personalId, structure: "personal", plan_type: "free", can_access_with_session: true },
+        { id: teamId, structure: "workspace", plan_type: "team", can_access_with_session: scenario !== "unavailable" }] });
   if (url.pathname === "/oauth/authorize") {
-    assert.equal(url.searchParams.get("current_workspace_id"), teamId);
-    assert.equal(url.searchParams.get("allowed_workspace_id"), teamId);
+    const expected = scenario === "team-gone" ? personalId : teamId;
+    assert.equal(url.searchParams.get("current_workspace_id"), expected);
+    assert.equal(url.searchParams.get("allowed_workspace_id"), expected);
     callback = url.searchParams.get("redirect_uri") + "?code=fixture&state=" + url.searchParams.get("state");
     res.writeHead(302, { location: base + "/workspace" }); return res.end();
   }
   if (url.pathname === "/workspace") return res.end("<h1>Select your workspace</h1>");
   if (url.pathname === "/api/accounts/workspace/select") {
-    assert.equal(JSON.parse(Buffer.concat(chunks)).workspace_id, teamId);
+    assert.equal(JSON.parse(Buffer.concat(chunks)).workspace_id, scenario === "team-gone" ? personalId : teamId);
     return send({ continue_url: callback });
   }
   if (url.pathname === "/oauth/token") {
-    const token = scenario === "mismatch" ? jwt(personalId, "free") : jwt(teamId, "team");
+    const token = scenario === "mismatch" || scenario === "team-gone" ? jwt(personalId, "free") : jwt(teamId, "team");
     return send({ access_token: token, id_token: token, refresh_token: "new-workspace-refresh", expires_in: 3600 });
   }
   res.statusCode = 404; send({ error: "unexpected path" });
@@ -46,12 +48,12 @@ base = `http://127.0.0.1:${server.address().port}`;
 try {
   await fs.writeFile(output, JSON.stringify({ accounts: [{ credentials: { email, chatgpt_account_id: personalId } }] }));
   await seedWebSession(output, { filePath: webFile, accessToken: jwt(personalId, "free") });
-  const run = () => promisify(execFile)(process.execPath, ["src/protocol-login.mjs", "--email", email,
+  const run = (extraEnv = {}) => promisify(execFile)(process.execPath, ["src/protocol-login.mjs", "--email", email,
     "--chatgpt-base", base, "--auth-base", base, "--output-mode", "sub2api", "--sub2api-out", output,
     "--checkpoint", path.join(temp, "checkpoint.json")], {
     cwd: root, timeout: 20000, windowsHide: true, env: { ...process.env, NODE_ENV: "test",
       CHATGPT_PROXY_URL: "", TOSUB2_CODEX_AUTH_MODE: "local", TOSUB2_WEB_SESSION_PATH: webFile,
-      TOSUB2_EXPECTED_WORKSPACE_ID: teamId, TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE: "team" },
+      TOSUB2_EXPECTED_WORKSPACE_ID: teamId, TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE: "team", ...extraEnv },
   });
   await run();
   const saved = JSON.parse(await fs.readFile(output, "utf8")).accounts[0];
@@ -70,7 +72,17 @@ try {
     assert.equal(await fs.readFile(output, "utf8"), original);
     if (scenario === "unavailable") assert(!calls.some(c => c.includes("/oauth/")));
   }
-  console.log("WORKSPACE_PROTOCOL_PASS personal Web session authorizes exact live Team; missing HTML list selected once; signed target normalized; mismatch and unavailable target preserve output");
+  // A team-child whose invited team space disappeared authorizes its personal
+  // space instead of retrying the dead workspace on every attempt.
+  scenario = "team-gone"; calls = [];
+  const personalRun = await run({ TOSUB2_INVITED_WORKSPACE_ID: teamId });
+  assert.match(personalRun.stdout, /\[workspace\] 团队空间/);
+  const personal = JSON.parse(await fs.readFile(output, "utf8")).accounts[0];
+  assert.equal(personal.credentials.chatgpt_account_id, personalId, "a dead team space must fall back to the personal workspace");
+  assert.equal(personal.credentials.plan_type, "free");
+  assert.equal(personal.extra.workspace_id, personalId);
+  assert(calls.some(c => c.includes("/oauth/")), "the fallback must still finish the OAuth exchange");
+  console.log("WORKSPACE_PROTOCOL_PASS personal Web session authorizes exact live Team; missing HTML list selected once; signed target normalized; mismatch and unavailable target preserve output; a disappeared team space falls back to the personal workspace");
 } finally {
   server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   await fs.rm(temp, { recursive: true, force: true });

@@ -124,6 +124,28 @@ async (page) => {
       expectedTitle: "SMSBower-Enterprise-LongPlatformName-Global：上游平台余额不足或所选国家当前无可用号码，请更换国家或稍后重试",
       expectedTone: "tone-error",
     },
+    {
+      // A refusal that is being retried must stay a neutral "switching number"
+      // state instead of painting the account as a 接码 platform failure.
+      status: "phone",
+      smsStatus: "refused",
+      smsProviderName: "SMSBower",
+      phoneError: "上游把本次号码验证判为风控（账号/出口 IP 级），本轮继续换号；反复出现时先更换出口 IP 或稍后再试",
+      expectedShortLabel: "换号中",
+      expectedTitle: "上游拒绝了当前号码，正在换号继续 · 上游风控反馈：上游把本次号码验证判为风控（账号/出口 IP 级），本轮继续换号；反复出现时先更换出口 IP 或稍后再试",
+      expectedTone: "tone-waiting",
+    },
+    {
+      // An upstream verdict that gave up keeps the error tone but is named as
+      // upstream risk control, not as the platform.
+      status: "phone",
+      smsStatus: "error",
+      smsProviderName: "SMSBower",
+      smsError: "上游已拒绝并提示号码验证存在风控",
+      expectedShortLabel: "上游风控",
+      expectedTitle: "上游已拒绝并提示号码验证存在风控",
+      expectedTone: "tone-error",
+    },
   ];
 
   await page.route(/\/api\/jobs(?:\?|$)/, async route => {
@@ -218,7 +240,9 @@ async (page) => {
     check(mutations.length === 0, "opening popover must not trigger any mutation requests");
 
     // Capture Screenshot 2: Opened floating popover on waiting_sms task
-    await page.locator(".table-frame").screenshot({ path: `${evidence}/sms-open-popover.png` });
+    // Capturing the entire tall table scrolls its anchor out of view and closes
+    // the popover. Capture the viewport while the interaction stays in place.
+    await page.screenshot({ path: `${evidence}/sms-open-popover.png` });
     await openPopover.screenshot({ path: `${evidence}/sms-popover-detail.png` });
 
     const otpInput = openPopover.getByRole("textbox", { name: "+60123456789 的验证码" });
@@ -345,6 +369,12 @@ async (page) => {
 
     await openPopover.getByRole("button", { name: "换号" }).click();
     check(requests.some(r => r.url.endsWith("/input") && r.body.action === "change_phone" && r.body.value === ""), "change_phone action mismatch");
+    // Finish the mutation before the next check uses these controls as the Tab
+    // boundaries; disabled controls are intentionally outside the focus loop.
+    await page.waitForFunction(() => {
+      const actions = [...document.querySelectorAll(".sms-task-popover .text-action")];
+      return actions.length === 2 && actions.every(button => !button.disabled);
+    });
 
     await page.keyboard.press("Escape");
     await openPopover.waitFor({ state: "hidden" });
@@ -354,13 +384,17 @@ async (page) => {
     interactionStep = "keyboard-submit-and-focus-trap";
     await triggerOf(1).click();
     await openPopover.waitFor({ state: "visible" });
+    // The native popover and its ResizeObserver placement settle across frames.
+    // Start keyboard navigation after the newly opened top layer has painted.
+    await openPopover.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const input = openPopover.getByRole("textbox", { name: "+60123456789 的验证码" });
-    const close = openPopover.getByRole("button", { name: "关闭手机验证浮层" });
-    await close.focus();
-    await page.keyboard.press("Shift+Tab");
-    check(await openPopover.getByRole("button", { name: "换号" }).evaluate(el => el === document.activeElement), "reverse Tab escaped popover");
-    await page.keyboard.press("Tab");
-    check(await close.evaluate(el => el === document.activeElement), "Tab did not cycle to first popover control");
+    // The account-copy button precedes Close in the keyboard focus order.
+    const firstControl = openPopover.locator(".copyable-account").first();
+    const changePhone = openPopover.getByRole("button", { name: "换号" });
+    await firstControl.press("Shift+Tab");
+    check(await changePhone.evaluate(el => el === document.activeElement), "reverse Tab escaped popover");
+    await changePhone.press("Tab");
+    check(await firstControl.evaluate(el => el === document.activeElement), "Tab did not cycle to first popover control");
     await input.fill("234567");
     const before = requests.length;
     await Promise.all([

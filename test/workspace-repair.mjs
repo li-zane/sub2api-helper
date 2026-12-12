@@ -23,7 +23,12 @@ try {
   // Explicit non-login selection still stays on the chosen personal workspace.
   assert.equal((await identifyWebPlan(client, { ...options, preferTeam: false })).workspaceId, "personal");
   payload.accounts.team.account = { ...team, is_deactivated: true, error: { code: "workspace_deactivated", message: "组织已停用" } };
-  assert.deepEqual(await identifyWebPlan(client, { ...options, web: { workspaceId: "team" } }), { workspaceId: "personal", planType: "free" });
+  assert.deepEqual(await identifyWebPlan(client, { ...options, web: { workspaceId: "team" } }),
+    { workspaceId: "personal", planType: "free", fallback: { from: "team", to: "personal", reason: "degraded" } },
+    "a broken team space falls back to the account's personal space");
+  assert.deepEqual(await identifyWebPlan(client, { ...options, web: { workspaceId: "removed-team" } }),
+    { workspaceId: "personal", planType: "free", fallback: { from: "removed-team", to: "personal", reason: "missing" } },
+    "a team space that disappeared from the account list also falls back");
   const disabled = normalizeAccountWorkspaces(payload).workspaces.find(w => w.id === "team");
   assert.equal(disabled.availabilityCode, "workspace_deactivated");
   assert.match(workspaceFailureTooltip(disabled, "空间已停用"), /错误代码：workspace_deactivated/);
@@ -93,6 +98,20 @@ try {
   assert.equal(canLoginWeb({ ...job, sessionResetPending: true }, { maintenance: true }), false, "scheduled Web maintenance must not compete with session reset");
   for (const patch of [{ child: {} }, { status: "running" }, { poolRefreshReady: true }, { poolRefreshError: null }, { autoTaskStatus: "running" }, { autoRepairOperation: {} }]) assert.equal(canLoginWeb({ ...job, ...patch }, { maintenance: true }), false);
   assert.match(server, /isBusy: job =>[^\n]*canLoginWeb\(job, \{ maintenance: true \}\)/);
+  // A team space that disappeared must not keep being pinned: the console drops
+  // the dead team link when the child protocol reports the personal fallback.
+  const fallbackSource = server.slice(server.indexOf("function applyWorkspaceFallback("), server.indexOf("function helperLoginProxyRoute("));
+  const fallbackLogs = [];
+  const applyWorkspaceFallback = vm.runInNewContext(fallbackSource + "\napplyWorkspaceFallback;", {
+    appendJobLog: (_job, text) => fallbackLogs.push(text), touch: () => {}, Date,
+  });
+  const fallbackJob = { teamWorkspaceId: "team", workspaceOAuthPending: { workspaceId: "team" }, workspaceOAuthTarget: { workspaceId: "team" } };
+  assert.equal(applyWorkspaceFallback(fallbackJob, { from: "team", to: "personal", planType: "free", reason: "missing" }), true);
+  assert.equal(fallbackJob.teamWorkspaceId, null, "a dead team pin must not survive the fallback");
+  assert.equal(fallbackJob.workspaceOAuthPending, null); assert.equal(fallbackJob.workspaceOAuthTarget, null);
+  assert.deepEqual([fallbackJob.workspaceFallback.from, fallbackJob.workspaceFallback.to, fallbackJob.workspaceFallback.planType], ["team", "personal", "free"]);
+  assert.match(fallbackLogs[0], /改用个人空间/);
+  assert.equal(applyWorkspaceFallback({ teamWorkspaceId: "team" }, { from: "team" }), false, "a notice without a target changes nothing");
   const { WebSessionMonitor } = await load("src/web-session-monitor.mjs");
   temporary = await fs.mkdtemp(path.join(os.tmpdir(), "workspace-repair-"));
   let now = Date.now(), repairs = 0;

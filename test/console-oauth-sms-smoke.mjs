@@ -116,33 +116,43 @@ try {
   await waitJob(reject, j => j.status === "phone" && /上限/.test(j.prompt || ""));
   assert.equal(gets - beforeReject, 3, "default limit must include the first purchased number");
   const rejectedCount = gets; await new Promise(r => setTimeout(r, 200)); assert.equal(gets, rejectedCount, "risk rejection exceeded paid limit"); await api(`/api/jobs/${reject}/cancel`, {});
-  for (const prefix of ["rate-limit", "wrong-otp"]) {
-    const before = gets, id = await create(prefix);
+  {
+    // Throttling is an account/exit-IP verdict, so it is retried within the
+    // configured number budget instead of ending the authorization.
+    const before = gets, id = await create("rate-limit");
+    await waitJob(id, j => /上限/.test(j.prompt || ""));
+    assert.equal(gets - before, 3, "throttled send must spend the configured number budget");
+    await new Promise(r => setTimeout(r, 200)); assert.equal(gets - before, 3, "rate-limit exceeded paid limit");
+    await api(`/api/jobs/${id}/cancel`, {});
+  }
+  {
+    const before = gets, id = await create("wrong-otp");
     await waitJob(id, j => j.smsStatus === "error");
-    await new Promise(r => setTimeout(r, 200)); assert.equal(gets - before, 1, prefix + " must not buy another number");
+    await new Promise(r => setTimeout(r, 200)); assert.equal(gets - before, 1, "wrong-otp must not buy another number");
     await api(`/api/jobs/${id}/cancel`, {});
     assert.equal((await phoneHistory(id)).length, 0, "failed validation must not create a phone credential");
   }
   for (const prefix of ["suspicious-stop", "partial-suspicious-stop", "otp-suspicious-stop"]) {
     denyNextCancellation = true;
     const before = gets, id = await create(prefix);
-    let stopped;
-    try { stopped = await waitJob(id, j => j.status === "failed" && /PHONE_RISK_REJECTED/.test(j.lastError || "")); }
+    let limited;
+    try { limited = await waitJob(id, j => /上限/.test(j.prompt || "")); }
     catch (error) {
       const current = await job(id), history = await api(`/api/jobs/${id}/logs`);
       throw Error(`${prefix} finalJob=${JSON.stringify(current)} logs=${JSON.stringify(history.data.logs).slice(-1800)} ${error.message}`);
     }
-    assert.equal(gets - before, 1, prefix + " must stop after a risk-control refusal");
-    assert.match(stopped.prompt || "", /本次授权已结束/);
+    // A risk-control refusal keeps switching numbers until the budget instead of
+    // ending the authorization after the first paid number.
+    assert.equal(gets - before, 3, prefix + " must spend the configured number budget");
+    assert.doesNotMatch(limited.prompt || "", /本次授权已结束/, prefix + " must not end the authorization on a risk refusal");
+    assert.equal(limited.status, "phone", prefix + " must keep the phone step reachable");
     await new Promise(r => setTimeout(r, 200));
-    assert.equal(gets - before, 1, prefix + " bought another number after the stop");
+    assert.equal(gets - before, 3, prefix + " bought another number after the budget");
     await waitJob(id, j => j.smsPendingCancellationCount === 0);
     assert(statuses.filter(s => s.id === `fixture-${before + 1}` && s.status === "8").length >= 2, `${prefix} expected two cancellation attempts; before=${before} statuses=${JSON.stringify(statuses.slice(-12))}`);
-    assert.equal(gets - before, 1, prefix + " cancellation retry cleared the risk stop");
-    assert.equal((await job(id)).status, "failed");
-    assert.match((await job(id)).lastError, /PHONE_RISK_REJECTED/);
-    assert.equal((await job(id)).loginAutomationPause.reason, "phone_unverified");
+    assert.equal(gets - before, 3, prefix + " cancellation retry cleared the number budget");
     assert.equal((await phoneHistory(id)).length, 0, "risk-rejected numbers must not create phone credentials");
+    await api(`/api/jobs/${id}/cancel`, {});
   }
   assert.equal((await settings(true, 2)).status, 200);
   const beforeTwo = gets, two = await create("reject-phone-limit-two");
@@ -168,5 +178,5 @@ try {
   const bad = await api("/api/sms-provider-settings", { settings: { selectedProviderId: "smsbower", autoAcquire: "true", configs: {} } }); assert.equal(bad.status, 400);
   assert.equal((await api("/api/sms-provider-settings")).data.settings.autoAcquire, true, "invalid save corrupted working settings");
   assert(!logs.includes("fixture-sms-key"));
-  console.log("OAUTH_SMS_CONSOLE_PASS opt-in automatic acquire/poll/submit/complete; number-scoped and suspicious-risk handling; durable cooldown across accounts; per-number timeout, cancellation and replacement; global429/wrong-OTP/no-stock stop; configurable limits/restart; invalid-save preservation; no stdout keys");
+  console.log("OAUTH_SMS_CONSOLE_PASS opt-in automatic acquire/poll/submit/complete; number-scoped and account-level refusals both replace the number within the budget; durable cooldown across accounts; per-number timeout, cancellation and replacement; wrong-OTP/no-stock stop without buying; configurable limits/restart; invalid-save preservation; no stdout keys");
 } finally { releaseHold?.(); await stop(); sms.closeAllConnections(); await new Promise(r => sms.close(r)); await fs.rm(root, { recursive: true, force: true }); }

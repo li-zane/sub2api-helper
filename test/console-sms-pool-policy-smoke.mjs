@@ -49,7 +49,20 @@ try {
   await settings(10); before = buys.length; id = await create("pool-voip"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]); assert.match((await api(`/api/jobs/${id}/logs`)).data.logs, /上游禁止 VoIP，立即排除/);
   await settings(2); before = buys.length; id = await create("pool-duplicate"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]); assert.equal((await metadata(id)).sms_pool_policy.failures["dr|73|3243"], 1);
   await settings(1); before = buys.length; id = await create("pool-otp"); await waitJob(id, j => j.status === "completed"); assert.deepEqual(buys.slice(before).map(o => o.providerId), ["3243", "3253"]);
-  for (const prefix of ["pool-rate", "pool-wrong"]) { before = buys.length; id = await create(prefix); await waitJob(id, j => j.smsStatus === "error"); await new Promise(r => setTimeout(r, 150)); assert.equal(buys.length - before, 1); assert.deepEqual((await metadata(id)).sms_pool_policy.failures, {}); await api(`/api/jobs/${id}/cancel`, {}); }
+  for (const prefix of ["pool-rate", "pool-wrong"]) {
+    before = buys.length; id = await create(prefix);
+    if (prefix === "pool-rate") {
+      // Account/exit-IP throttling keeps switching numbers instead of failing the
+      // attempt, and it must never blacklist the supplier pool.
+      await waitJob(id, j => /上限/.test(j.prompt || ""));
+      assert.equal(buys.length - before, 8, "throttling must spend the configured number budget");
+    } else {
+      await waitJob(id, j => j.smsStatus === "error"); await new Promise(r => setTimeout(r, 150));
+      assert.equal(buys.length - before, 1, "a wrong code must not buy another number");
+    }
+    assert.deepEqual((await metadata(id)).sms_pool_policy.failures, {});
+    await api(`/api/jobs/${id}/cancel`, {});
+  }
   single = true; await settings(1, "country"); before = buys.length; id = await create("pool-fixed"); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 1); assert(buys.slice(before).every(o => o.country === "73"));
   const manual = await api(`/api/jobs/${id}/sms-number`, { providerId: "smsbower", config: config("country") }); assert.equal(manual.status, 502); assert.equal(buys.length - before, 1, "manual take-number bypassed current task exclusions");
   await api(`/api/jobs/${id}/cancel`, {}); before = buys.length; assert.equal((await api(`/api/jobs/${id}/retry`, {})).status, 200); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 0, "new authorization must preserve the durable pool cooldown"); await api(`/api/jobs/${id}/cancel`, {});
@@ -69,5 +82,5 @@ try {
   assert(buys.every(o => o.country !== "12" && o.providerId !== "3209"), "virtual pool was purchased");
   assert.equal((await settings(0)).status, 400); assert.equal((await api("/api/sms-provider-settings")).data.settings.maxFailuresPerPool, 10);
   await stop(); await start(); assert.equal((await api("/api/sms-provider-settings")).data.settings.maxFailuresPerPool, 10); assert(!logs.includes("fixture-sms-key"));
-  console.log("SMS_POOL_HTTP_PASS threshold2/1/config persistence; cross-account cooldown and account-key isolation; VoIP immediate; virtual never purchased; duplicate/order/OTP dedupe; global429/wrongOTP no blacklist; fixed-country no cross; manual and new authorization honor cooldown; total cap preserved; private durable policy");
+  console.log("SMS_POOL_HTTP_PASS threshold2/1/config persistence; cross-account cooldown and account-key isolation; VoIP immediate; virtual never purchased; duplicate/order/OTP dedupe; account-level throttling retried without pool blame and wrong OTP never blacklisted; fixed-country no cross; manual and new authorization honor cooldown; total cap preserved; private durable policy");
 } finally { await stop(); sms.closeAllConnections(); await new Promise(r => sms.close(r)); assert(path.resolve(dir).startsWith(path.resolve(os.tmpdir()) + path.sep)); await fs.rm(dir, { recursive: true, force: true }); }

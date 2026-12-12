@@ -16,11 +16,17 @@ assert.equal((await identifyWebPlan(client, { chatgptBase: "http://fixture", web
 payload.accounts.team.account.is_deactivated = true;
 await assert.rejects(identifyWebPlan(client, { chatgptBase: "http://fixture" }), /WEB_PLAN_UNAVAILABLE/);
 payload.accounts.personal.account.structure = "personal";
-assert.deepEqual(await identifyWebPlan(client, { chatgptBase: "http://fixture", web: { workspaceId: "team" }, allowPersonalFallback: true }), { planType: "free", workspaceId: "personal" }, "monitor repair may use the single verified available personal space, never a stale business JWT");
+assert.deepEqual(await identifyWebPlan(client, { chatgptBase: "http://fixture", web: { workspaceId: "team" }, allowPersonalFallback: true }),
+  { planType: "free", workspaceId: "personal", fallback: { from: "team", to: "personal", reason: "degraded" } },
+  "monitor repair may use the single verified available personal space, never a stale business JWT");
 await assert.rejects(identifyWebPlan(client, { chatgptBase: "http://fixture", web: { workspaceId: "team" } }), /WEB_PLAN_UNAVAILABLE/, "manual flows do not silently change workspace");
 payload = { accounts: [{ id: "only", plan_type: "plus" }] };
 assert.equal((await identifyWebPlan(client, { chatgptBase: "http://fixture" })).planType, "plus");
 await assert.rejects(identifyWebPlan(client, { chatgptBase: "http://fixture", web: { workspaceId: "missing" } }), /WEB_PLAN_UNAVAILABLE/);
+payload = { accounts: [{ id: "only", plan_type: "plus", structure: "personal" }] };
+assert.deepEqual(await identifyWebPlan(client, { chatgptBase: "http://fixture", web: { workspaceId: "removed-team" }, allowPersonalFallback: true }),
+  { planType: "plus", workspaceId: "only", fallback: { from: "removed-team", to: "only", reason: "missing" } },
+  "a pinned workspace that disappeared from the list falls back to the single personal space");
 payload = { accounts: [{ id: "first", plan_type: "plus" }, { id: "other", plan_type: "free" }] };
 await assert.rejects(identifyWebPlan(client, { chatgptBase: "http://fixture" }), /WEB_PLAN_UNAVAILABLE/);
 payload = { accounts: [{ id: "only" }] };

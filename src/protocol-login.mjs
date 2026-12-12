@@ -543,18 +543,36 @@ async function run() {
     };
     let checkpoint = null;
     let reauthenticationClient = null;
-    const expectedWorkspace = process.env.TOSUB2_EXPECTED_WORKSPACE_ID
+    // A team-child pin names the invited team space. Only that pin may fall back:
+    // a team space can disappear, while an explicit workspace switch must never
+    // be re-targeted silently.
+    const invitedWorkspaceId = String(process.env.TOSUB2_INVITED_WORKSPACE_ID || "").trim();
+    let expectedWorkspace = process.env.TOSUB2_EXPECTED_WORKSPACE_ID
       ? { workspaceId: process.env.TOSUB2_EXPECTED_WORKSPACE_ID, planType: process.env.TOSUB2_EXPECTED_WORKSPACE_PLAN_TYPE } : null;
+    const teamChildPin = () => Boolean(expectedWorkspace && invitedWorkspaceId && invitedWorkspaceId === expectedWorkspace.workspaceId);
 
     async function selectCodexProxy() {
       const identity = await identifyWebPlan(client, { chatgptBase,
         web: expectedWorkspace ? { ...web, workspaceId: expectedWorkspace.workspaceId } : web,
-        allowPersonalFallback: !expectedWorkspace, preferTeam: !expectedWorkspace, verifyTokenWorkspace: !expectedWorkspace,
+        allowPersonalFallback: !expectedWorkspace || teamChildPin(), preferTeam: !expectedWorkspace, verifyTokenWorkspace: !expectedWorkspace,
         historyRoot: path.dirname(sub2apiOutPath), email });
-      if (expectedWorkspace && identity.workspaceId !== expectedWorkspace.workspaceId) throw new Error("WORKSPACE_OAUTH_MISMATCH: 已选择的工作空间不再可用，已停止授权");
+      // Only a workspace that accounts/check proved usable may stand in for the
+      // page's workspace list; the fallback target is verified the same way.
+      let verifiedWorkspacePin = expectedWorkspace?.workspaceId || null;
+      if (expectedWorkspace && identity.workspaceId !== expectedWorkspace.workspaceId) {
+        if (!teamChildPin()) throw new Error("WORKSPACE_OAUTH_MISMATCH: 已选择的工作空间不再可用，已停止授权");
+        // The invited team space is gone: authorize the account's own personal
+        // space instead of retrying a workspace that no longer exists.
+        console.log(`[workspace] 团队空间 ${mask(expectedWorkspace.workspaceId)} 已不可用，本次授权改用个人空间 ${mask(identity.workspaceId)}（${identity.planType || "未知"}）`);
+        reportWorkspaceFallback({ from: expectedWorkspace.workspaceId, to: identity.workspaceId,
+          planType: identity.planType || null, reason: identity.fallback?.reason || "unusable" });
+        // Normalize the export against the space actually signed, not the dead team.
+        expectedWorkspace = identity.planType ? { workspaceId: identity.workspaceId, planType: identity.planType } : null;
+        verifiedWorkspacePin = identity.workspaceId || null;
+      }
       web = { ...web, workspaceId: identity.workspaceId, planType: identity.planType };
       codexOptions.currentWorkspaceId = identity.workspaceId || undefined;
-      codexOptions.verifiedWorkspaceId = expectedWorkspace?.workspaceId;
+      codexOptions.verifiedWorkspaceId = verifiedWorkspacePin || undefined;
       codexOptions.allowedWorkspaceIds = identity.workspaceId ? [identity.workspaceId] : undefined;
       if (process.env.TOSUB2_PHASED_PROXY !== "1") return;
       const route = await requestCodexProxy(identity);
@@ -1687,8 +1705,16 @@ export async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, pa
     payload = await loadWorkspaceSelectionPage(client, { authBase, payload, requestedWorkspaceId });
   }
   const available = uniqueWorkspaceAccounts({ accounts: payload?.["oai-client-auth-session"]?.workspaces }).filter(isUsableWorkspaceAccount);
-  const candidates = requestedWorkspaceId ? available.filter(a => a.id === requestedWorkspaceId) : [...available.filter(isTeamWorkspaceAccount), ...available.filter(a => !isTeamWorkspaceAccount(a))];
-  if (requestedWorkspaceId && !candidates.length) throw new Error("WORKSPACE_TARGET_UNAVAILABLE: 邀请目标空间尚未确认可用，请核对邀请状态后重试");
+  let candidates = requestedWorkspaceId ? available.filter(a => a.id === requestedWorkspaceId) : [...available.filter(isTeamWorkspaceAccount), ...available.filter(a => !isTeamWorkspaceAccount(a))];
+  if (requestedWorkspaceId && !candidates.length) {
+    // The invited team space can disappear after the invitation. Authorizing the
+    // account's own personal space beats failing every login on a dead target.
+    const personal = available.filter(a => a.structure === "personal" || a.kind === "personal");
+    if (personal.length !== 1) throw new Error("WORKSPACE_TARGET_UNAVAILABLE: 邀请目标空间尚未确认可用，请核对邀请状态后重试");
+    console.log(`[workspace] 邀请目标空间 ${mask(requestedWorkspaceId)} 不可用，本次登录改用个人空间 ${mask(personal[0].id)}`);
+    reportWorkspaceFallback({ from: requestedWorkspaceId, to: personal[0].id, planType: null, reason: "missing" });
+    candidates = personal;
+  }
   if (!candidates.length) {
     console.log("[web] Workspace page did not include a selectable workspace; skipping selection.");
     return { payload, workspaceId: null };
@@ -2074,9 +2100,16 @@ export async function identifyWebPlan(client, { chatgptBase, web = null, allowPe
       || teams.sort((a, b) => a.id.localeCompare(b.id))[0]
       || selected;
   }
+  let fallback = null;
   if (allowPersonalFallback && !usable(selected)) {
     const personal = accounts.filter(a => (a.structure === "personal" || a.kind === "personal") && usable(a));
-    if (personal.length === 1) selected = personal[0];
+    if (personal.length === 1) {
+      const pinnedId = String(web?.workspaceId || "").trim();
+      const reason = !pinnedId ? "unusable-selection"
+        : accounts.some(a => (a.account_id || a.id) === pinnedId) ? "degraded" : "missing";
+      fallback = { from: pinnedId || (currentId ? String(currentId) : null), to: personal[0].account_id || personal[0].id, reason };
+      selected = personal[0];
+    }
   }
   if (!usable(selected)) {
     throw new Error("WEB_PLAN_UNAVAILABLE: 未确认当前工作空间，已停止按 PlanType 选择代理");
@@ -2086,7 +2119,7 @@ export async function identifyWebPlan(client, { chatgptBase, web = null, allowPe
   const planType = (tokenAccountId === workspaceId ? planTypeFromClaims(claims) : null)
     || normalizePlanType(selected.plan_type || selected.planType);
   if (!planType) throw new Error("WEB_PLAN_UNAVAILABLE: 当前工作空间未返回 PlanType");
-  return { planType, workspaceId };
+  return { planType, workspaceId, ...(fallback ? { fallback } : {}) };
 }
 
 function assertWebTokenWorkspace(accessToken, workspaceId) {
@@ -2094,6 +2127,14 @@ function assertWebTokenWorkspace(accessToken, workspaceId) {
   if (tokenWorkspaceId && workspaceId && tokenWorkspaceId !== workspaceId) {
     throw new Error("WEB_LOGIN_WORKSPACE_MISMATCH: Web token 与选中空间不一致，需要重新登录后确认真实空间绑定");
   }
+}
+
+// The console owns the durable binding: report a workspace change so it can drop
+// a dead team pin instead of pinning the same dead space on every attempt.
+function reportWorkspaceFallback(fallback) {
+  if (!fallback?.to) return;
+  if (!process.connected || typeof process.send !== "function") return;
+  try { process.send({ type: "workspace-fallback", ...fallback }, () => {}); } catch { /* telemetry must not interrupt login */ }
 }
 
 function requestCodexProxy(identity) {

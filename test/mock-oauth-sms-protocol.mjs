@@ -14,7 +14,12 @@ try {
   for (;;) {
     const phone = await rl.question("Phone number, E.164 format (p=quit): ");
     number++;
-    if (email.startsWith("suspicious-stop") || email.startsWith("partial-suspicious-stop") || email.startsWith("reject-phone") || email.startsWith("reject-once") && number === 1 || email.startsWith("partial-reject") && number === 1 || email.startsWith("rate-limit")) {
+    if (email.startsWith("account-off")) {
+      console.log(`[warn] Could not send SMS to ${phone}: HTTP 403: account_suspended`);
+      console.log("[info] Enter another phone number, or q to quit.");
+      continue;
+    }
+    if (email.startsWith("suspicious-stop") || email.startsWith("partial-suspicious-stop") || email.startsWith("reject-phone") || email.startsWith("reject-once") && number === 1 || email.startsWith("partial-reject") && number === 1 || email.startsWith("rate-limit") || email.startsWith("risk-cap")) {
       const numberScoped = email.startsWith("reject-phone") || email.startsWith("reject-once") || email.startsWith("partial-reject");
       const error = email.startsWith("rate-limit") ? "HTTP 429: too many requests" : numberScoped
         ? 'HTTP 400: {"message":"Phone number already in use. Please use a different phone number.","code":"phone_number_in_use"}'

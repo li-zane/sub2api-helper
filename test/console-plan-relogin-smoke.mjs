@@ -130,7 +130,9 @@ process.disconnect(); process.stdin.destroy();
   await waitFor(async()=> (await jobs()).filter(j=>selected.some(x=>x.id===j.id)&&j.status==="email_otp").length===known.length);
   for(const j of selected){
     const current=await job(j.id), log=(await trace()).findLast(t=>t.email===j.email&&t.phase==="login");
-    assert.equal(log.fixed,"1");
+    // Pinned only when the login actually runs through a bound proxy; a direct
+    // route (and a rotating dynamic proxy) must keep session rotation possible.
+    assert.equal(log.fixed, current.assignedProxyId ? "1" : "0", `login fixed flag follows the real binding (${j.email})`);
     assert.equal(log.helperLoginProxy.kind, log.proxy ? "proxy" : "direct");
     if (current.assignedProxyId) assert.equal(log.helperLoginProxy.name, proxies.find(p => p.id === current.assignedProxyId).name, "spawn receives actual selected proxy name");
     if(j.planType==="free"){assert.equal(log.proxy,"");assert.equal(current.assignedProxyId,null);}
@@ -149,7 +151,7 @@ process.disconnect(); process.stdin.destroy();
     const current=await job(j.id),log=(await trace()).findLast(t=>t.email===j.email&&t.phase==="login");
     if(j.planType==="free"){assert.equal(current.assignedProxyId,3);assert.equal(new URL(log.proxy).hostname,"b.invalid");}
     if(j.planType==="pro"){assert.equal(current.assignedProxyId,null);assert.equal(log.proxy,"");}
-    assert.equal(log.fixed,"1");
+    assert.equal(log.fixed, current.assignedProxyId ? "1" : "0", `login fixed flag follows the real binding (${j.email})`);
     await post(`/api/jobs/${j.id}/input`,{action:"email_otp",value:"123456"});
     await waitFor(async()=> (await job(j.id)).status==="completed"&&!(await job(j.id)).poolRefreshAction);
   }

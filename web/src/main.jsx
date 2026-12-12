@@ -28,6 +28,7 @@ import { refreshOpenJob } from "./job-list-poll.mjs";
 import { JOB_LIST_POLL_INTERVAL_MS, useJobList } from "./use-job-list.jsx";
 import { JobListTable } from "./job-list-table.jsx";
 import { poolRefreshFeedback, recentOperation } from "./recent-operation.mjs";
+import { isUpstreamPhoneRefusal, smsCompactLabel } from "./sms-feedback.mjs";
 import { formatUsageTotal } from "./usage-totals.mjs";
 import { hasUsageSnapshot, mergeUsageSnapshot } from "./usage-snapshot.mjs";
 import { TaskToasts } from "./task-toasts.jsx";
@@ -5729,7 +5730,7 @@ function getInputConfig(status, currentPhone) {
 
 function smsStatusText(job) {
   const providerName = job.smsProviderName || "接码平台";
-  if (job.smsError) return `${providerName}：${job.smsError}`;
+  if (job.smsError) return isUpstreamPhoneRefusal(job.smsError) ? job.smsError : `${providerName}：${job.smsError}`;
   return {
     requesting: `${providerName}：正在获取手机号`,
     number_acquired: `${providerName}：已获取手机号，正在发送验证码`,
@@ -5737,6 +5738,7 @@ function smsStatusText(job) {
     submitting: `${providerName}：已收到验证码，正在自动提交`,
     submitted: `${providerName}：验证码已自动提交`,
     manual_submitted: `${providerName}：已停止自动读取，正在验证手动输入的验证码`,
+    refused: "上游拒绝了当前号码，正在换号继续",
     completed: `${providerName}：手机验证已通过，订单已完成`,
   }[job.smsStatus] || `${providerName}：处理中`;
 }
@@ -5745,7 +5747,11 @@ function getSmsCompactEntry(job) {
   const isPhoneStep = ["phone", "phone_otp"].includes(job.status);
   const hasPhoneTarget = Boolean(job.currentPhone && ["working", "phone", "phone_otp"].includes(job.status));
   const hasActiveSms = Boolean(job.smsStatus && !["idle", "unavailable"].includes(job.smsStatus)) || Boolean(job.smsError);
-  const hasError = Boolean(job.smsError) || job.smsStatus === "error" || Boolean(job.phoneError);
+  // A refusal that is being retried is not a failure: it must not paint the
+  // account red while the next number is already being acquired.
+  const retryingRefusal = job.smsStatus === "refused";
+  const upstreamRefusal = isUpstreamPhoneRefusal(job.smsError) || isUpstreamPhoneRefusal(job.phoneError);
+  const hasError = Boolean(job.smsError) || job.smsStatus === "error" || Boolean(job.phoneError && !retryingRefusal);
 
   const parts = [];
   if (hasActiveSms) {
@@ -5759,7 +5765,7 @@ function getSmsCompactEntry(job) {
     parts.push(`当前手机号：${job.currentPhone}`);
   }
   if (job.phoneError) {
-    parts.push(`手机验证反馈：${job.phoneError}`);
+    parts.push(`${upstreamRefusal ? "上游风控反馈" : "手机验证反馈"}：${job.phoneError}`);
   }
   const fullSummary = parts.join(" · ") || "手机验证与接码";
 
@@ -5767,7 +5773,7 @@ function getSmsCompactEntry(job) {
     return {
       tone: "error",
       isCompleted: false,
-      shortLabel: job.phoneError && !job.smsError && job.smsStatus !== "error" ? "号码异常" : "接码异常",
+      shortLabel: smsCompactLabel(job),
       icon: <CircleAlert size={11} />,
       fullSummary,
       ariaLabel: fullSummary,
@@ -5790,6 +5796,7 @@ function getSmsCompactEntry(job) {
     submitting: { tone: "running", shortLabel: "提交中", icon: <LoaderCircle className="spin" size={11} /> },
     submitted: { tone: "running", shortLabel: "已提交", icon: <PhoneIncoming size={11} /> },
     manual_submitted: { tone: "running", shortLabel: "核验中", icon: <LoaderCircle className="spin" size={11} /> },
+    refused: { tone: "waiting", shortLabel: "换号中", icon: <LoaderCircle className="spin" size={11} /> },
   };
   if (compactStates[job.smsStatus]) {
     return {
@@ -5834,12 +5841,13 @@ function getSmsStatusView(job) {
   const fullText = smsStatusText(job);
   const errorText = typeof job.smsError === "string" ? job.smsError.trim() : "";
   if (errorText || job.smsStatus === "error") {
+    const upstream = isUpstreamPhoneRefusal(errorText) || isUpstreamPhoneRefusal(job.phoneError);
     return {
       tone: "error",
       spinning: false,
       providerName,
-      primary: "接码任务异常",
-      secondary: errorText || "请检查平台或重试",
+      primary: upstream ? "上游风控拦截" : "接码任务异常",
+      secondary: errorText || job.phoneError || "请检查平台或重试",
       fullText,
     };
   }
@@ -5850,6 +5858,7 @@ function getSmsStatusView(job) {
     submitting: { tone: "running", spinning: true, primary: "自动提交验证码", secondary: "已收到短信验证码，正在提交校验" },
     submitted: { tone: "running", spinning: false, primary: "验证码已提交", secondary: "等待平台校验结果" },
     manual_submitted: { tone: "running", spinning: true, primary: "验证手动验证码", secondary: "已停止自动读取，正在核验手动验证码" },
+    refused: { tone: "waiting", spinning: true, primary: "上游拒绝，正在换号", secondary: job.phoneError || "已释放该号码并申请下一个号码" },
     completed: { tone: "success", spinning: false, primary: "手机验证已通过", secondary: "接码订单已完成" },
   };
   const matched = states[job.smsStatus] || { tone: "running", spinning: true, primary: "接码处理中", secondary: null };

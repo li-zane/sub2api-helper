@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { poolRefreshFeedback, recentOperation } from "../web/src/recent-operation.mjs";
+import { isUpstreamPhoneRefusal, smsCompactLabel } from "../web/src/sms-feedback.mjs";
 import { setDisplayTimeZone } from "../web/src/display-time.mjs";
 
 const labels = { completed: "已完成", canceled: "授权已取消", phone: "待手机号", working: "处理中", failed: "失败" };
@@ -105,6 +106,23 @@ setDisplayTimeZone('UTC');
 assert(recentOperation(reductionJob).text.includes('03:18:00'));
 setDisplayTimeZone('Asia/Shanghai');
 assert.equal(recentOperation({ ...reductionJob, lastOperationAt: '2026-11-16T04:00:00Z', lastOperationType: 'credential_update' }, labels).type, 'credential_update');
+// 接码反馈：上游风控不属于接码平台故障，过期的自动任务错误不得冒充本次原因。
+const riskPhone = recentOperation({ ...base, status: "phone", phoneError: "上游把本次号码验证判为风控（账号/出口 IP 级），本轮继续换号；略" }, labels);
+assert.match(riskPhone.text, /上游风控反馈/);
+assert.doesNotMatch(riskPhone.text, /手机验证反馈/);
+const platformPhone = recentOperation({ ...base, status: "phone", phoneError: "该手机号不可用或已被使用，正在更换手机号" }, labels);
+assert.match(platformPhone.text, /手机验证反馈/);
+const staleAuto = recentOperation({ ...base, status: "failed", lastError: "PHONE_SEND_STOPPED: 短信发送失败", autoTaskStatus: "failed",
+  autoTaskError: "重新授权未完成：SMS_TIMEOUT: 接码超时（10 分钟）", autoTaskErrorAt: "2026-11-01T00:00:00Z" }, labels);
+assert(!staleAuto.text.includes("SMS_TIMEOUT"), "a stale auto-task error must not be reported as this operation's cause");
+const freshAuto = recentOperation({ ...base, status: "failed", lastError: "PHONE_SEND_STOPPED: 短信发送失败", autoTaskStatus: "failed",
+  autoTaskError: "重新授权未完成：fixture 新失败", autoTaskErrorAt: "2026-11-05T01:30:00Z" }, labels);
+assert.match(freshAuto.text, /自动任务失败[\s\S]*fixture 新失败/);
+assert.equal(isUpstreamPhoneRefusal("上游提示该账号/出口 IP 验证请求过多"), true);
+assert.equal(isUpstreamPhoneRefusal("SMSBower：余额不足"), false);
+assert.equal(smsCompactLabel({ smsError: "上游风控拒绝", smsStatus: "error" }), "上游风控");
+assert.equal(smsCompactLabel({ smsError: "余额不足", smsStatus: "error" }), "接码异常");
+assert.equal(smsCompactLabel({ phoneError: "该手机号不可用或已被使用" }), "号码异常");
 console.log('OVERLOAD_REDUCTION_UI_PASS duration/deadline; pending tone; actual recovery time; manual/partial preservation; legacy/zero duration; no-op reduction; retry; timezone; newer-operation precedence');
 console.log("RECENT_OPERATION_PASS scoped Web/auth/security/update results; original response codes and JSON; stale-feedback isolation; diagnostics preserved");
 console.log("COOLDOWN_OPERATION_UI_PASS cooling/duration/deadline; completed/resume time; original thresholds; display timezone; unrelated newer operation; linked reauthorization; failure and manual/ban outcomes");

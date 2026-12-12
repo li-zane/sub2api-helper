@@ -157,7 +157,8 @@ try {
       && job.smsPendingCancellationCount === 0
       && smsActions.filter(item => item.action === "setStatus" && item.status === "8").length === releasedOrderCount + 1,
   );
-  assert.equal(returnedToPhone.smsStatus, "error");
+  assert.equal(returnedToPhone.smsStatus, "refused");
+  assert.equal(returnedToPhone.smsError, null, "a retried upstream refusal must not be reported as a supplier failure");
   assert.equal(smsChecks - smsChecksBeforeRejectedNumber, 1);
   assert.equal(
     smsActions.filter((item) => item.action === "setStatus" && item.status === "6").length,
