@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   browserIdentityForTlsProfile,
   DirectTlsProfileProbe,
+  proxySessionWithId,
   proxySupportsSessionRotation,
   rotateProxySession,
   TlsFingerprintTransport,
@@ -106,6 +107,19 @@ try {
   const fixed = "socks5h://user:password@proxy.example:5000";
   assert.equal(proxySupportsSessionRotation(fixed), false);
   assert.equal(rotateProxySession(fixed), fixed);
+
+  // Direct-plan authorization pins one deterministic session per account so two
+  // accounts never authorize from the same exit IP.
+  const pinnedA = new URL(proxySessionWithId(original, "a1b2c3d4"));
+  const pinnedB = new URL(proxySessionWithId(original, "99887766"));
+  assert.equal(decodeURIComponent(pinnedA.username), "account-region-JP-sid-a1b2c3d4-t-20");
+  assert.equal(pinnedA.password, "password");
+  assert.equal(proxySessionWithId(original, "a1b2c3d4"), proxySessionWithId(original, "a1b2c3d4"), "the pinned session is deterministic");
+  assert.notEqual(decodeURIComponent(pinnedA.username), decodeURIComponent(pinnedB.username), "different accounts get different sessions");
+  const pinnedKookeey = new URL(proxySessionWithId(kookeey, "zz99"));
+  assert.match(decodeURIComponent(pinnedKookeey.password), /^proxy-secret-JP-[0-9]{8}-20m$/);
+  assert.notEqual(decodeURIComponent(pinnedKookeey.password), "proxy-secret-JP-91977332-20m");
+  assert.equal(proxySessionWithId(fixed, "a1b2c3d4"), fixed, "a proxy without a session keeps its URL");
 
   const sameProxyRetry = new TlsFingerprintTransport({
     enabled: true,

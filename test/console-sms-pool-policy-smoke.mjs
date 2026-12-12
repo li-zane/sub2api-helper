@@ -1,4 +1,4 @@
-import "./legacy-import-fixture.mjs";
+﻿import "./legacy-import-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -54,7 +54,7 @@ try {
     if (prefix === "pool-rate") {
       // Account/exit-IP throttling keeps switching numbers instead of failing the
       // attempt, and it must never blacklist the supplier pool.
-      await waitJob(id, j => /上限/.test(j.prompt || ""));
+      await waitJob(id, j => j.status === "failed" && /上限/.test(j.prompt || ""));
       assert.equal(buys.length - before, 8, "throttling must spend the configured number budget");
     } else {
       await waitJob(id, j => j.smsStatus === "error"); await new Promise(r => setTimeout(r, 150));
@@ -66,9 +66,9 @@ try {
   single = true; await settings(1, "country"); before = buys.length; id = await create("pool-fixed"); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 1); assert(buys.slice(before).every(o => o.country === "73"));
   const manual = await api(`/api/jobs/${id}/sms-number`, { providerId: "smsbower", config: config("country") }); assert.equal(manual.status, 502); assert.equal(buys.length - before, 1, "manual take-number bypassed current task exclusions");
   await api(`/api/jobs/${id}/cancel`, {}); before = buys.length; assert.equal((await api(`/api/jobs/${id}/retry`, {})).status, 200); await waitJob(id, j => j.smsStatus === "error" && /非虚拟/.test(j.smsError || "")); assert.equal(buys.length - before, 0, "new authorization must preserve the durable pool cooldown"); await api(`/api/jobs/${id}/cancel`, {});
-  single = false; await settings(10, "global", 2); before = buys.length; id = await create("pool-all"); await waitJob(id, j => /上限 2 次/.test(j.prompt || "")); assert.equal(buys.length - before, 2); await api(`/api/jobs/${id}/cancel`, {});
+  single = false; await settings(10, "global", 2); before = buys.length; id = await create("pool-all"); await waitJob(id, j => j.status === "failed" && /上限 2 次/.test(j.prompt || "")); assert.equal(buys.length - before, 2); await api(`/api/jobs/${id}/cancel`, {});
   await settings(2, "global", 8); before = buys.length; id = await create("pool-all-tiers");
-  await waitJob(id, j => /上限 8 次/.test(j.prompt || ""));
+  await waitJob(id, j => j.status === "failed" && /上限 8 次/.test(j.prompt || ""));
   assert.deepEqual(buys.slice(before).map(o => [o.country, o.providerId]), [["73", "3243"], ["73", "3253"], ["1001", "3253"], ["73", "3328"], ["1001", "3328"], ["33", "3288"], ["1001", "3288"], ["73", "3243"]], "upstream ordinary refusals must traverse countries and tiers before repeat");
   assert.equal((await metadata(id)).sms_pool_policy.failures["dr|73|3243"], 2);
   const tierHistory = (await api(`/api/jobs/${id}/logs`)).data.logs;

@@ -62,11 +62,12 @@ try {
   // 1. A risk-control refusal keeps buying numbers until the budget, and the
   //    authorization stays on the phone step with a clear cause.
   await api(`/api/jobs/${seededId}/relogin`, {});
-  const limited = await wait(async () => { const j = await job(seededId); return j.status === "phone" && /上限/.test(j.prompt || "") && j; });
+  const limited = await wait(async () => { const j = await job(seededId); return j.status === "failed" && /^SMS_NUMBER_BUDGET_EXHAUSTED:/.test(j.lastError || "") && j; });
   assert.equal(purchase, budget, `risk refusals must spend the configured budget, purchased=${purchase}`);
   assert.match(limited.phoneError || "", /风控/);
-  assert.doesNotMatch(limited.prompt || "", /本次授权已结束/, "a risk refusal must not end the authorization");
-  assert.equal(limited.status, "phone", "a risk refusal must keep the phone step alive");
+  assert.match(limited.lastError || "", /风控/);
+  assert.match(limited.prompt || "", /上限 3 次/);
+  assert.doesNotMatch(limited.prompt || "", /本次授权已结束/, "the prompt must name the budget, not the generic stop text");
   await new Promise(r => setTimeout(r, 300));
   assert.equal(purchase, budget, "risk refusal purchased past the budget");
   // Every purchased number is released, including the first denied cancellation.

@@ -520,6 +520,31 @@ export function proxySupportsSessionRotation(proxyUrl) {
   }
 }
 
+// Pin one deterministic session instead of a random one: the same account keeps
+// the same exit IP, while different accounts never share an exit.
+export function proxySessionWithId(proxyUrl, sessionId) {
+  const id = String(sessionId || "").replace(/[^A-Za-z0-9]/g, "").slice(0, 8);
+  if (!id) return proxyUrl;
+  try {
+    const parsed = new URL(proxyUrl);
+    const username = decodeURIComponent(parsed.username);
+    const pinned = username.replace(/(^|-)sid-[A-Za-z0-9]+(?=-|$)/, `$1sid-${id}`);
+    if (pinned !== username) {
+      parsed.username = pinned;
+      return parsed.toString();
+    }
+    const password = decodeURIComponent(parsed.password);
+    const match = /^(.*-[A-Za-z]{2})-([0-9]{8})-(\d+m)$/i.exec(password);
+    if (!match) return proxyUrl;
+    let digits = 0;
+    for (const char of id) digits = (digits * 31 + char.charCodeAt(0)) % 100000000;
+    parsed.password = `${match[1]}-${String(digits).padStart(8, "0")}-${match[3]}`;
+    return parsed.toString();
+  } catch {
+    return proxyUrl;
+  }
+}
+
 function rotateKookeeySession(password) {
   const match = /^(.*-[A-Za-z]{2})-([0-9]{8})-(\d+m)$/i.exec(password);
   if (!match) return password;

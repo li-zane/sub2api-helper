@@ -49,7 +49,7 @@ import { createSmsProvider, publicSmsProviderDefinitions, readSmsProviderBalance
 import { loadSmsSettings, saveSmsSettings } from "./sms-settings.mjs";
 import { oauthErrorMessage } from "./oauth-errors.mjs";
 import { hasJobTotpKey, isReauthorizationComplete, isTotpRotationComplete, postAuthorizationRecoveryActions } from "./task-auto-state.mjs";
-import { DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
+import { DirectTlsProfileProbe, proxySessionWithId, proxySupportsSessionRotation } from "./tls-transport.mjs";
 import { OverloadMonitor } from "./overload-monitor.mjs";
 import { ProxyQualityService } from "./proxy-quality.mjs";
 import { ProxyDiagnostics, confirmedExit } from "./proxy-diagnostics.mjs";
@@ -2759,7 +2759,7 @@ export function createConsoleApp(options = {}) {
       if (!current()) return;
       const oauthSettings = consoleSettings.current.accountProxyMode === "plan" && ["full", "web_login"].includes(mode)
         ? { codexAuthMode: consoleSettings.current.codexAuthMode, phasedProxy: true, loginProxyFixed: Boolean(job.proxyUrl),
-            loginProxyUrl: job.proxyUrl || authorizationPhaseProxyUrl(job) }
+            loginProxyUrl: job.proxyUrl || consoleSettings.current.globalProxyUrl }
         : ["full", "refresh"].includes(mode) ? await codexOAuthSettingsForJob(job)
           : { codexAuthMode: "local", ...(consoleSettings.current.accountProxyMode === "plan" && !hasBinding ? { phasedProxy: true, loginProxyUrl: consoleSettings.current.globalProxyUrl } : {}) };
       if (!current()) return;
@@ -2798,12 +2798,12 @@ export function createConsoleApp(options = {}) {
     await stopLoginAttempt(job, { mode: job.runMode || entry.mode, message, prompt, logPrefix: "login-timeout" });
   }
 
-  function stopAutomaticSmsAttempt(job, code, reason) {
+  function stopAutomaticSmsAttempt(job, code, reason, { prompt = "接码已停止，本次授权已结束，可检查原因后手动重新授权" } = {}) {
     if (!smsProviderSettingsState.settings.autoAcquire || !job.child || isTerminalStatus(job.status)) return false;
     job.smsAutoStopped = true;
     job.smsAutoBlockedRunId = job.runId;
     void stopLoginAttempt(job, { mode: job.runMode, message: `${code}: ${reason}`,
-      prompt: "接码已停止，本次授权已结束，可检查原因后手动重新授权", smsError: reason, logPrefix: "sms-stop" })
+      prompt, smsError: reason, logPrefix: "sms-stop" })
       .catch(error => appendJobLog(job, `[sms-stop] 任务收尾失败：${error.message}\n`));
     return true;
   }
@@ -2875,10 +2875,11 @@ export function createConsoleApp(options = {}) {
     return true;
   }
 
-  function helperLoginProxyRoute(job, proxyUrl) {
+  function helperLoginProxyRoute(job, proxyUrl, { dynamic = false } = {}) {
     if (!proxyUrl) return { kind: "direct", name: "直连" };
     const bound = proxyUrl === job.proxyUrl && Boolean(job.boundProxyName && normalizeStoredProxyId(job.assignedProxyId));
-    return { kind: "proxy", name: bound ? job.boundProxyName : proxyUrl === consoleSettings.current.globalProxyUrl ? "动态代理" : "自定义代理",
+    const dynamicProxy = dynamic || proxyUrl === consoleSettings.current.globalProxyUrl;
+    return { kind: "proxy", name: bound ? job.boundProxyName : dynamicProxy ? "动态代理" : "自定义代理",
       proxyId: bound ? normalizeStoredProxyId(job.assignedProxyId) : null };
   }
 
@@ -5423,14 +5424,17 @@ export function createConsoleApp(options = {}) {
     if (job.smsAutoStopped || job.smsAutoRetryReady === false) return;
     const limit = state.settings.maxAutoNumbers;
     if ((job.smsAutoNumberCount || 0) >= limit) {
-      job.prompt = job.phoneError
+      const prompt = job.phoneError
         ? `本轮已达自动取号上限 ${limit} 次（换满 ${limit} 个号码仍被拒绝：${job.phoneError}）`
         : `自动取号已达本次授权上限 ${limit} 次，请检查接码反馈后手动处理`;
       if (!job.smsAutoLimitLogged) {
         job.smsAutoLimitLogged = true;
-        appendJobLog(job, `[sms] 自动取号已达上限 ${limit} 次，停止购买新号码。\n`);
+        appendJobLog(job, `[sms] 自动取号已达上限 ${limit} 次，停止购买新号码并结束本次尝试。\n`);
         touch(job);
       }
+      // Waiting for the SMS deadline would repeat the same outcome ten minutes
+      // later and report it as SMS_TIMEOUT instead of the real cause.
+      stopAutomaticSmsAttempt(job, "SMS_NUMBER_BUDGET_EXHAUSTED", job.phoneError || `本轮已用满自动取号上限 ${limit} 次`, { prompt });
       return;
     }
     const runId = job.runId;
@@ -9126,23 +9130,32 @@ export function createConsoleApp(options = {}) {
 
   // A PlanType that resolves to direct would send the phone binding and OAuth
   // steps out of the shared host IP although the Web login already used the
-  // configured dynamic proxy. Keep that same exit for the authorization phase;
-  // the pool binding itself stays direct. An explicit manual direct binding is
-  // never overridden.
+  // configured dynamic proxy. Keep that same proxy for the authorization phase,
+  // but pin one deterministic session per account: several accounts authorizing
+  // through one exit IP is exactly what upstream reads as "similar phone
+  // numbers" risk control. The pool binding itself stays direct, and an explicit
+  // manual direct binding is never overridden.
+  function directPlanProxySessionId(email) {
+    return crypto.createHash("sha256").update(`direct-plan\0${String(email || "").toLowerCase()}`).digest("hex").slice(0, 8);
+  }
+
   function authorizationPhaseProxyUrl(job) {
     if (job.proxyUrl || job.manualProxyBinding || job.proxyFallbackActive) return job.proxyUrl || null;
     if (consoleSettings.current.accountProxyMode !== "plan") return null;
-    return consoleSettings.current.globalProxyUrl || null;
+    const template = consoleSettings.current.globalProxyUrl;
+    if (!template) return null;
+    return proxySupportsSessionRotation(template) ? proxySessionWithId(template, directPlanProxySessionId(job.email)) : template;
   }
 
   function planCodexProxyRoute(job, workspaceId) {
     const config = sub2ApiSettingsConfig;
     const proxyUrl = authorizationPhaseProxyUrl(job);
-    if (proxyUrl && !job.proxyUrl && job.authorizationPhaseProxyRunId !== job.runId) {
+    const dynamicProxy = Boolean(proxyUrl) && !job.proxyUrl && !job.manualProxyBinding;
+    if (dynamicProxy && job.authorizationPhaseProxyRunId !== job.runId) {
       job.authorizationPhaseProxyRunId = job.runId;
-      appendJobLog(job, "[proxy-plan] 该 PlanType 的方案为直连，授权阶段改用网页登录使用的同一个动态代理；号池绑定保持直连。\n");
+      appendJobLog(job, "[proxy-plan] 该 PlanType 的方案为直连，授权阶段改用网页登录使用的同一个动态代理（本账号独立会话）；号池绑定保持直连。\n");
     }
-    return { proxyUrl, helperLoginProxy: helperLoginProxyRoute(job, proxyUrl), codexAuthMode: consoleSettings.current.codexAuthMode,
+    return { proxyUrl, helperLoginProxy: helperLoginProxyRoute(job, proxyUrl, { dynamic: dynamicProxy }), codexAuthMode: consoleSettings.current.codexAuthMode,
       workspaceId: typeof workspaceId === "string" ? workspaceId : null,
       sub2ApiOAuth: ["sub2api", "cli"].includes(consoleSettings.current.codexAuthMode) ? { baseUrl: config.baseUrl, adminApiKey: config.adminApiKey, proxyId: normalizeStoredProxyId(job.assignedProxyId) } : null };
   }

@@ -113,14 +113,14 @@ try {
     assert.equal((await phoneHistory(id)).length, 1, "rejected numbers/code receipts must not create credentials");
   }
   const beforeReject = gets, reject = await create("reject-phone");
-  await waitJob(reject, j => j.status === "phone" && /上限/.test(j.prompt || ""));
+  await waitJob(reject, j => j.status === "failed" && /SMS_NUMBER_BUDGET_EXHAUSTED/.test(j.lastError || ""));
   assert.equal(gets - beforeReject, 3, "default limit must include the first purchased number");
   const rejectedCount = gets; await new Promise(r => setTimeout(r, 200)); assert.equal(gets, rejectedCount, "risk rejection exceeded paid limit"); await api(`/api/jobs/${reject}/cancel`, {});
   {
     // Throttling is an account/exit-IP verdict, so it is retried within the
     // configured number budget instead of ending the authorization.
     const before = gets, id = await create("rate-limit");
-    await waitJob(id, j => /上限/.test(j.prompt || ""));
+    await waitJob(id, j => j.status === "failed" && /SMS_NUMBER_BUDGET_EXHAUSTED/.test(j.lastError || ""));
     assert.equal(gets - before, 3, "throttled send must spend the configured number budget");
     await new Promise(r => setTimeout(r, 200)); assert.equal(gets - before, 3, "rate-limit exceeded paid limit");
     await api(`/api/jobs/${id}/cancel`, {});
@@ -136,7 +136,7 @@ try {
     denyNextCancellation = true;
     const before = gets, id = await create(prefix);
     let limited;
-    try { limited = await waitJob(id, j => /上限/.test(j.prompt || "")); }
+    try { limited = await waitJob(id, j => j.status === "failed" && /SMS_NUMBER_BUDGET_EXHAUSTED/.test(j.lastError || "")); }
     catch (error) {
       const current = await job(id), history = await api(`/api/jobs/${id}/logs`);
       throw Error(`${prefix} finalJob=${JSON.stringify(current)} logs=${JSON.stringify(history.data.logs).slice(-1800)} ${error.message}`);
@@ -144,8 +144,8 @@ try {
     // A risk-control refusal keeps switching numbers until the budget instead of
     // ending the authorization after the first paid number.
     assert.equal(gets - before, 3, prefix + " must spend the configured number budget");
-    assert.doesNotMatch(limited.prompt || "", /本次授权已结束/, prefix + " must not end the authorization on a risk refusal");
-    assert.equal(limited.status, "phone", prefix + " must keep the phone step reachable");
+    assert.doesNotMatch(limited.prompt || "", /本次授权已结束/, prefix + " must report the budget, not the generic stop text");
+    assert.equal(limited.status, "failed", prefix + " ends the attempt at the budget instead of idling until the SMS deadline");
     await new Promise(r => setTimeout(r, 200));
     assert.equal(gets - before, 3, prefix + " bought another number after the budget");
     await waitJob(id, j => j.smsPendingCancellationCount === 0);
@@ -156,11 +156,11 @@ try {
   }
   assert.equal((await settings(true, 2)).status, 200);
   const beforeTwo = gets, two = await create("reject-phone-limit-two");
-  await waitJob(two, j => /上限 2 次/.test(j.prompt || "")); assert.equal(gets - beforeTwo, 2);
+  await waitJob(two, j => j.status === "failed" && /上限 2 次/.test(j.prompt || "")); assert.equal(gets - beforeTwo, 2);
   await api(`/api/jobs/${two}/cancel`, {});
   assert.equal((await settings(true, 12, 10, "fixture-sms-key-high-limit")).status, 200);
   const beforeTwelve = gets, twelve = await create("reject-phone-limit-twelve");
-  await waitJob(twelve, j => /上限 12 次/.test(j.prompt || ""));
+  await waitJob(twelve, j => j.status === "failed" && /上限 12 次/.test(j.prompt || ""));
   assert.equal(gets - beforeTwelve, 12, "configured cap above ten must be enforced without truncation");
   await api(`/api/jobs/${twelve}/cancel`, {});
   await settings(true, 2);
