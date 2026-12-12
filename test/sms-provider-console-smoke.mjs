@@ -227,6 +227,13 @@ async function waitForJson(url) {
   throw new Error("console did not start");
 }
 
+async function accountLogTail(jobId) {
+  try {
+    const text = await fs.readFile(path.join(outputRoot, jobId, "account.log"), "utf8");
+    return `account.log (tail):\n${text.slice(-1600)}`;
+  } catch { return "(no account.log)"; }
+}
+
 async function waitForJob(headers, jobId, predicate) {
   const deadline = Date.now() + 10_000;
   let lastJob = null;
@@ -239,7 +246,7 @@ async function waitForJob(headers, jobId, predicate) {
     if (job?.status === "failed") throw new Error(job.lastError || "task failed");
     await delay(50);
   }
-  throw new Error(`task did not reach expected state: ${JSON.stringify(lastJob)}`);
+  throw new Error(`task did not reach expected state: ${JSON.stringify(lastJob)}\n${await accountLogTail(jobId)}`);
 }
 
 function listen(server) {

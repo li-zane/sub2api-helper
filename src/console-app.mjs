@@ -4861,7 +4861,9 @@ export function createConsoleApp(options = {}) {
       if (smsScanBase + phoneNumberPromptIndex > (job.smsLastFailurePosition ?? -1)) job.smsAutoRetryReady = true;
       maybeAcquireAutomaticSms(job);
     } else if (phoneOtpPromptIndex > phoneNumberPromptIndex) {
-      if (job.smsStatus !== "error") job.phoneError = null;
+      // Keep the refusal reason visible while the flow is still switching numbers;
+      // a late prompt re-render must not erase why the previous number was dropped.
+      if (!["error", "refused"].includes(job.smsStatus)) job.phoneError = null;
       setStage(
         job,
         "phone_otp",
